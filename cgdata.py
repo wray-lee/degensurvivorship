@@ -78,6 +78,17 @@ class Client:
         self.retries = retries
 
     def get(self, path: str, params: dict | None = None) -> dict:
+        try:
+            return self._get(path, params)
+        except CoinGeckoError as e:
+            # A Demo-tier key is also "CG-..." shaped. If the paid base
+            # rejects it, retry once on the public base instead of failing.
+            if not self.pro or "HTTP 400" not in str(e) and "HTTP 401" not in str(e):
+                raise
+            self.pro, self.base, self.header = False, PUBLIC_BASE, "x-cg-demo-api-key"
+            return self._get(path, params)
+
+    def _get(self, path: str, params: dict | None = None) -> dict:
         url = self.base + path
         if params:
             url += "?" + urllib.parse.urlencode(params)

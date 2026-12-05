@@ -64,7 +64,8 @@ the x-cg-pro-api-key header. Any other key is treated as a Demo key on
 https://api.coingecko.com/api/v3 with x-cg-demo-api-key. The public base
 rejects a paid key with error 10010, so the two must not be mixed.
 Client.ping() and Client.key_usage() (plan, rate limit, remaining calls) check
-which tier a key belongs to.
+which tier a key belongs to. If a CG- shaped key is rejected by the paid base,
+the client retries once on the public base as a Demo key.
 
 ## How CoinGecko API is used
 
@@ -112,7 +113,7 @@ bundled; record the terminal and browser while running it.
 python -m pytest -q
 ```
 
-Sixteen tests cover slippage monotonicity, the historical cohort and its
+Seventeen tests cover slippage monotonicity, the historical cohort and its
 observed exit death, per-pool pricing against the SOL move, calendar-day holds,
 no-trade exits without an invented haircut, cash never going negative,
 attribution conservation, malformed request payloads, Pro/Demo key routing, and

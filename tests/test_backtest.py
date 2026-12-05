@@ -135,6 +135,26 @@ def test_client_sends_pro_key_header_to_pro_base(monkeypatch):
     assert any(k.lower() == "x-cg-pro-api-key" and v == "CG-Z-test" for k, v in seen.items())
 
 
+def test_demo_key_falls_back_to_public_base(monkeypatch):
+    import urllib.error
+    calls = []
+    class FakeResponse:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"ok":true}'
+    def fake_urlopen(req, timeout):
+        calls.append(req.full_url)
+        if "pro-api" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 401, "bad key", {}, None)
+        return FakeResponse()
+    monkeypatch.setattr("cgdata.urllib.request.urlopen", fake_urlopen)
+    c = Client(api_key="CG-DEMO-shape")
+    assert c.get("/ping") == {"ok": True}
+    assert calls[0].startswith("https://pro-api.coingecko.com")
+    assert calls[-1].startswith("https://api.coingecko.com")
+    assert c.header == "x-cg-demo-api-key"
+
+
 def test_demo_key_and_keyless_paths_use_public_base(monkeypatch):
     seen = {}
     class FakeResponse:
