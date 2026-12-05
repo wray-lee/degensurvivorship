@@ -1,68 +1,68 @@
 {
-  "pools_in_universe": 20,
-  "dead_pools_held": 0,
-  "dead_pools_excluded": 1,
-  "final_equity_usd": 95.8,
-  "return_pct": -4.196,
+  "pools_in_universe": 142,
+  "dead_pools_held": 1,
+  "dead_pools_excluded": 0,
+  "final_equity_usd": 99.43,
+  "return_pct": -0.568,
   "attribution_usd": {
-    "market_usd": 0.226,
-    "liquidity_and_idiosyncratic_usd": -2.226,
-    "slippage_usd": -1.602,
-    "fees_usd": -0.594,
-    "total_usd": -4.196
+    "sol_market_usd": -5.311,
+    "pool_price_usd": 5.359,
+    "slippage_usd": -0.018,
+    "fees_usd": -0.598,
+    "total_usd": -0.568
   },
   "positions": [
     {
-      "pool": "QRL / SOL",
-      "address": "8adpCt4BNsVCumbVCYnTetSdy1EtEkQa3WVqy5fHSj8",
-      "reserve_usd": 24085.88,
-      "amount_usd": 20.0,
-      "entry": 1.278e-05,
-      "exit": 1.253e-05,
+      "pool": "WETH / SOL",
+      "address": "HktfL7iwGKT5QHjywQkcDnZXScoh811k7akrMZJkCcEF",
+      "reserve_usd": 3013663.65,
+      "amount_usd": 19.94,
+      "entry": 2381.43864961,
+      "exit": 2306.06446087,
       "dead_at_exit": false,
-      "slippage_usd": 0.033
+      "slippage_usd": 0.0
     },
     {
-      "pool": "MRBULL / SOL",
-      "address": "7pNwMxsVVhTwkV2jDQKq3kwioZ51tpFd4M7HG5SQcR4y",
-      "reserve_usd": 1744.98,
-      "amount_usd": 20.0,
-      "entry": 2.76e-06,
-      "exit": 2.71e-06,
+      "pool": "ZEC / USDC",
+      "address": "GTHKH8s82ZR8GTSFZ1dUu6wfdxhy59wpMShxzG5zjiPm",
+      "reserve_usd": 3138741.03,
+      "amount_usd": 19.94,
+      "entry": 1217.84153256,
+      "exit": 1229.89068266,
       "dead_at_exit": false,
-      "slippage_usd": 0.455
+      "slippage_usd": 0.0
     },
     {
-      "pool": "STABLECOW / USDT",
-      "address": "qDQWjFtXjCCfnrDfuCnn8joPcbJygAbFsjXSLZLpUHz",
-      "reserve_usd": 2346.47,
-      "amount_usd": 20.0,
-      "entry": 2.48e-06,
-      "exit": 2.43e-06,
+      "pool": "ZEC / SOL",
+      "address": "2TAgfogn8JRwwTnsGKUa6WUT5Xdv1iMEzfEDMor68X9C",
+      "reserve_usd": 2214543.68,
+      "amount_usd": 19.94,
+      "entry": 1214.53910959,
+      "exit": 1230.23282149,
       "dead_at_exit": false,
-      "slippage_usd": 0.337
+      "slippage_usd": 0.0
     },
     {
-      "pool": "PEGCOIN / USDT",
-      "address": "4rEc4HQADNTCX3JvVm1orEgptHKSt1fGg1bxpaetiG3u",
-      "reserve_usd": 1627.05,
-      "amount_usd": 20.0,
-      "entry": 1.62e-06,
-      "exit": 1.59e-06,
-      "dead_at_exit": false,
-      "slippage_usd": 0.488
+      "pool": "ZEC / USDC",
+      "address": "8WFduUYU7iX94E3ZMejpTXi5TadKh9j5qp5ez5uSBJwa",
+      "reserve_usd": 52230.52,
+      "amount_usd": 19.94,
+      "entry": 1217.3150032,
+      "exit": 1217.43967297,
+      "dead_at_exit": true,
+      "slippage_usd": 0.015
     },
     {
-      "pool": "BCAT / ZEC",
-      "address": "3oXvW2ZNgqgpSf9dV2w3AEaqkfSj6Kz1qPinoFNAgu6d",
-      "reserve_usd": 2728.85,
-      "amount_usd": 20.0,
-      "entry": 3.48e-06,
-      "exit": 3.41e-06,
+      "pool": "HYPE / SOL",
+      "address": "6oQ9wVex4mKZti2GsGCfD8FWTMMC9PLQkztRU5cd6MK8",
+      "reserve_usd": 526062.76,
+      "amount_usd": 19.94,
+      "entry": 77.42063966,
+      "exit": 78.2823326,
       "dead_at_exit": false,
-      "slippage_usd": 0.289
+      "slippage_usd": 0.002
     }
   ],
-  "data_source": "Snapshot: CoinGecko API / GeckoTerminal, captured 2026-12-05 ",
+  "data_source": "Snapshot: CoinGecko API / GeckoTerminal, t0 1792627200 UTC",
   "attribution_notice": "On-chain data provided by GeckoTerminal, via CoinGecko API"
 }

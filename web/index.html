@@ -4,15 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Degensurvivorship | Solana pool backtester</title>
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <main>
   <header>
-    <p class="attribution">On-chain data provided by <a href="https://www.geckoterminal.com">GeckoTerminal</a>, via <a href="https://www.coingecko.com/en/api">CoinGecko API</a>. Data source: CoinGecko API onchain/new_pools snapshot. Not financial advice.</p>
+    <p class="attribution">On-chain data provided by <a href="https://www.geckoterminal.com">GeckoTerminal</a>, via <a href="https://www.coingecko.com/en/api">CoinGecko API</a>. Data source: CoinGecko API onchain snapshots. Not financial advice.</p>
     <p class="eyebrow">Solana / CoinGecko onchain</p>
     <h1>Backtest the pools that died too</h1>
-    <p class="lede">Most DEX backtests delete dead pools and quietly overstate returns. This one keeps the full snapshot and charges liquidity, slippage and fees on every fill.</p>
+    <p class="lede">Most DEX backtests delete dead pools and quietly overstate returns. This one starts from a real historical cohort, prices every pool from its own candles, and keeps no-trade days in the result.</p>
   </header>
 
   <search>
@@ -21,25 +22,30 @@
       <div class="field">
         <label for="mode">Data mode</label>
         <select id="mode" name="mode">
-          <option value="demo">Saved snapshot (30-day SOL chart)</option>
-          <option value="live">Live public endpoints (rate limited)</option>
+          <option value="demo">Saved t0 cohort</option>
+          <option value="live">Live keyed cohort</option>
         </select>
       </div>
+      <p class="hint" id="mode-hint">Saved cohort: t0 2026-10-22 UTC, up to 4 days of forward candles. Hold is calendar days, priced from each pool's own daily candles.</p>
       <div class="field">
         <label for="budget">Budget (USD)</label>
-        <input id="budget" name="budget" type="number" min="10" max="10000" step="10" value="100" inputmode="decimal">
+        <input id="budget" name="budget" type="number" min="10" max="10000" step="10" value="100" inputmode="decimal" required>
       </div>
       <div class="field">
         <label for="min-liquidity">Min reserve (USD)</label>
-        <input id="min-liquidity" name="min_liquidity" type="number" min="0" step="100" value="1000" inputmode="decimal">
+        <input id="min-liquidity" name="min_liquidity" type="number" min="0" step="100" value="1000" inputmode="decimal" required>
       </div>
       <div class="field">
         <label for="min-volume">Min 24h volume (USD)</label>
-        <input id="min-volume" name="min_volume" type="number" min="0" step="100" value="100" inputmode="decimal">
+        <input id="min-volume" name="min_volume" type="number" min="0" step="100" value="100" inputmode="decimal" required>
+      </div>
+      <div class="field">
+        <label for="hold-days">Hold (days)</label>
+        <input id="hold-days" name="hold_days" type="number" min="1" max="30" step="1" value="4" inputmode="numeric" required>
       </div>
       <div class="field">
         <label for="top">Pools to hold</label>
-        <input id="top" name="top" type="number" min="1" max="20" step="1" value="5" inputmode="numeric">
+        <input id="top" name="top" type="number" min="1" max="20" step="1" value="5" inputmode="numeric" required>
       </div>
       <button type="submit">Run backtest</button>
       <p id="status" role="status" aria-live="polite"></p>
@@ -61,7 +67,7 @@
     <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="pos-caption">
       <table>
         <caption id="pos-caption">Selected pools, including dead-at-exit flag</caption>
-        <thead><tr><th scope="col">Pool</th><th scope="col">Reserve</th><th scope="col">Allocated</th><th scope="col">Slippage</th><th scope="col">Status</th></tr></thead>
+        <thead><tr><th scope="col">Pool</th><th scope="col">Reserve</th><th scope="col">Allocated</th><th scope="col">Entry / exit</th><th scope="col">Status</th></tr></thead>
         <tbody id="pos-body"></tbody>
       </table>
     </div>
