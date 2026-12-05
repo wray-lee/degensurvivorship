@@ -1,150 +1,126 @@
 # Degensurvivorship
 
-A survivorship-aware backtester for Solana DEX pools. It starts from every pool
-that traded in one historical daily candle, prices every pool from its own
-daily OHLCV, and keeps pools that stopped trading in the result instead of
-deleting them.
+A daily-candle strategy workbench and paper ledger for a **sample of historical Solana pool traders**, including pools that later stopped trading. Each position uses its own pool’s USD candles. Configure stop-loss, take-profit, trailing exits and periodic rebalancing, then tick a simulated ledger against live CoinGecko onchain data. Results include costs and losses.
 
-> On-chain data provided by [GeckoTerminal](https://www.geckoterminal.com), via
-> [CoinGecko API](https://www.coingecko.com/en/api).
+> On-chain data provided by [GeckoTerminal](https://www.geckoterminal.com), via [CoinGecko API](https://www.coingecko.com/en/api).
 
-Paper research only. It places no trades and makes no profit claim.
+## What was sampled?
 
-## What it does
+The saved build requested **pages 1–200 for each of the SOL, USDC and USDT token-pool listings** on 2026-12-05. It deduplicated the returned pool addresses, checked each historical candidate's own daily candles, and retained traders from 2026-10-22. This is **not a census**. Deeper pages exist; pools delisted before capture cannot be recovered. The listing order reflects conditions at capture, not at entry. Do not extrapolate a market-wide death rate from these rows.
 
-- Ships a saved snapshot from **2026-10-22**: 1,634 Solana pools that traded
-  that day, created between 2023 and 2026. The universe is every pool the
-  listing exposes for SOL, USDC or USDT, not today's trending list. 1,512 of
-  the 1,634 are not in the trending-200 list; 122 overlap.
-- Entry is the close of the **2026-10-22** daily candle (2026-10-23 00:00 UTC).
-  Exit is the close of the **2026-10-26** candle (2026-10-27 00:00 UTC) for a
-  4-day hold. Every fill reads only candles that had already finished, so
-  there is no intraday look-ahead.
-- Keeps survivorship real: a pool that never trades again after the exit is
-  kept and valued at its last observed close. The "Only pools launched that
-  day" cohort holds **CDUF / USDT**, which traded on 2026-10-22 and never
-  traded again. A zero-volume day that is followed by trading is reported as
-  "no trades at exit", not as a death.
-- Ranks by entry-day **volume**, **momentum** (entry candle vs the previous
-  candle) or **reversal** (faded momentum).
-- Sizes each buy at most 2% of the pool's entry-day traded volume and an equal
-  share of cash. No historical reserve is invented; volume is the only causal
-  liquidity number the API exposes for past days. Cash never goes negative.
-- Attributes return to the SOL move over the same close-to-close window, each
-  pool's own price move, volume slippage and taker fees. Components are
-  computed directly and asserted to sum to the total.
-- The result page shows an equity curve, per-position PnL, and the full
-  universe with a filter box, so a pool outside the top picks can be inspected.
+| Capture stage | Count |
+|---|---:|
+| Unique pools on the 600 listing pages | 11,847 |
+| Historical candidates checked for OHLCV | 8,209 |
+| Entry-day traders retained | 4,644 |
+| Retained traders absent from the trending-200 snapshot | 4,510 |
+| Retained traders with an unavailable October 27 exit and no later observed trade | 15 |
+| Retained traders with an unavailable November 20 exit and no later observed trade | 21 |
 
-### Limits, stated plainly
+The retained traders were created between **2022-04-28 and 2026-10-22**. The denominator for both stopped-trading counts is **4,644**, not the listing count. All 8,209 requested candidate histories returned; observations end at 2026-12-05 00:00 UTC.
 
-- **The saved cohort is still a listing survivorship test.** GeckoTerminal
-  removes pools from its listing. A pool that was delisted before 2026-12-05
-  cannot be enumerated, so the saved universe is "every listed pool that traded
-  on 2026-10-22". The README and the UI say so. Of the 2,961 pools enumerated,
-  only 2 never traded again after 2026-10-27, so the bias the backtester
-  corrects is real but small on this window.
-- One rebalanced round. Liquidity is the entry-day volume; a pool whose volume
-  collapses after entry is repriced by its own candles, not by reserve changes.
-- Live mode is a present-day listing, so it is survivor-only by construction.
-  It exists to show current numbers, not to test survivorship.
-- Slippage is a volume-impact proxy (half the order's share of the day's
-  volume, capped at 50% of the order). It is not a matched-order-book fill.
+The saved file includes listing coverage, base and quote token addresses, creation date, entry-day volume, daily OHLCV covering a preceding week and 28 forward days (when available), and last observed trade. Future data is used to label outcomes, never to rank entries. Display names such as **BTC / SOL** are unverified Solana token tickers, not evidence of a Bitcoin position; inspect the pool address and the exported base mint.
 
-## Setup
+## How to read a run
 
-Python 3.11+ (standard library only; pytest for tests). It runs from any
-directory:
+1. **Entry and exit:** offset 0 enters at 2026-10-23 00:00 UTC, the close of the October 22 candle. A four-calendar-day hold exits October 27 00:00 UTC. Later offsets reselect from original cohort members that traded in the new entry candle. This close-fill convention assumes execution at the observed close; it is not a latency-aware execution simulation.
+2. Rank by completed entry-day USD volume, momentum, reversal or the new trend signal. The trend signal requires four consecutive positive-volume completed candles, positive close-to-close momentum over three days, and entry-day volume above the mean of the preceding three days. It ranks qualifying assets by that momentum. Use at most one venue per base mint, regardless of quote. Stable/stable pairs are excluded. Filters use minimum entry-day volume and positive-volume days in the trailing week. This is a turnover/activity proxy; there is no historical transaction-count, distinct-trader, holder or reserve series here. Wash trading can pass it.
+3. **Funding and impact:** equal cash sleeves, capped at 2% of entry-day turnover. Fees and entry slippage must fit each sleeve before any exit proceeds become available. Slippage is half the order's share of that side's daily USD turnover, capped at 50%; fees are configurable per side. No historical reserve or constant-product fill is invented.
+4. Interim holding marks carry the last positive-volume close through quiet or missing days. After an early exit, marks carry net realized cash. At a scheduled liquidation, a missing or zero-volume exit candle receives **zero recovery**, not a sale at a stale close. A later observed trade makes this a quiet exit, not an observed death. “Stopped trading” means no subsequent trade observed through the observation horizon, not permanent token death. Zero recovery is a conservative deadline liquidation scenario, not a claim about other venues or eventual sale value.
+5. Assign each position’s SOL close-to-close benchmark move through its own exit date only to SOL-quoted notional. The remaining USD price change, slippage and fees reconcile to PnL. SOL/USDC follows the SOL base price but has no SOL **quote** allocation; cbBTC/USDC likewise receives none. These are arithmetic components, not estimated causal betas.
+6. The saved report runs the same settings over non-overlapping windows within the 28-day history. A four-day hold has seven rounds; each starts with the same budget, re-ranks on its own entry candle and reports empty selections as cash. This is a forward-price check on the original cohort, not a freshly enumerated universe at every date or a prospective trial. Comparing settings after seeing these returns is exploratory, not evidence of predictive edge.
 
-```bash
+## Trading rules
+
+Exit percentages and the rebalance interval default to 0, which disables them and preserves the original single-entry run. Stop-loss is relative to entry price. Take-profit is a limit above entry. The trailing level uses the highest high from previously completed holding candles, starting at entry price. A gap through a level fills at the open. When one candle touches both adverse and profit levels after opening between them, the adverse level wins. Exit timestamps identify the end of the triggering daily candle. Intraday touch ordering and executable liquidity remain unknown.
+
+At each rebalance boundary, close every remaining holding and select again using only candles completed by that boundary. Net cash after fees and turnover-based slippage funds the next equal sleeves. Early exits stay in cash until that boundary. An empty selection stays in cash. The exported positions include entry/exit timestamps and exit reason. An asset may appear in several rounds. Universe rows always show the full-window deadline outcome for entry-day traders, while position rows show strategy exits.
+
+### Saved results
+
+These runs use the committed sample, $100 starting cash, five positions, 0.3% fee per side and the default activity/turnover filters. Every sequential window resets its budget. The 28-day strategy row compounds rebalance proceeds within one run.
+
+| Configuration | First window | Later non-overlapping windows |
+|---|---:|---|
+| Volume, 4 days, exits disabled | −9.871% | −3.954%, −1.490%, −9.341%, −17.523%, −5.800%, −5.503% |
+| Momentum, 4 days, exits disabled | +67.897% | −23.092%, −25.260%, −15.565%, +527.038%, +21.417%, +18.217% |
+| Reversal, 4 days, exits disabled | +4.618% | +37.801%, −25.189%, −38.983%, −28.516%, +21.867%, +3.186% |
+| Trend, 14 days, SL 10%, TP 25%, trailing 12%, rebalance 4 days | +0.634% | −23.644% |
+| Trend, 28 days, same exits and rebalancing | −22.713% | Full saved window |
+
+Daily OHLCV can exaggerate recoverability in tiny pools and extreme momentum outliers. These descriptive results include losing settings and reflect a capped, survivor-biased listing capture. Parameter comparisons after viewing outcomes establish no predictive edge or promise of profit.
+
+## Run locally
+
+Python 3.11+; the app uses the standard library. Install pytest to run tests.
+
+```sh
 python -m pytest -q
 python cli.py --demo --output report.json
 python server.py
 ```
 
-Open http://127.0.0.1:8765. "Saved cohort" runs offline from the committed
-fixtures. "Live present-day listing" fetches the API keyed.
+Open http://127.0.0.1:8765. The saved sample works without a key. Use **Keep for comparison** before changing settings; **Export JSON** downloads the displayed run, including settings, round results, addresses and the universe. CLI and UI use the same validation and engine.
 
-On Windows, use `python` (or the `py` launcher). `python3` is usually not on
-PATH. `demo.sh` does the same three steps.
+```sh
+python cli.py --demo --start-day 4 --hold-days 4 --top 5 --rank volume --fee-pct 0.3 --min-active-days 3
+python cli.py --live --hold-days 2 --output live-report.json
+```
 
-### API key
+**Live is a current listing sample**, first 10 pages per token, not an archive. It keeps only candidates with a completed positive-volume entry candle. It is survivor-biased and has no forward observation period beyond the latest complete UTC day. Use the saved cohort for historical comparisons. Missing credentials or upstream failures return an actionable error; there is no silent substitution of saved data.
 
-Put COINGECKO_API_KEY in a .env file in this folder or a parent folder (the
-repo's parent workspace already has one). The client reads it in-process only.
-Keys starting with `CG-` are paid Pro/Analyst keys: they are sent to
-https://pro-api.coingecko.com/api/v3 with the x-cg-pro-api-key header. Any
-other key is a Demo key on https://api.coingecko.com/api/v3 with
-x-cg-demo-api-key. If a `CG-` shaped key is rejected by the paid base, the
-client retries once on the public base.
+### Live paper ledger
 
-The shipped key was checked at build time: `GET /key` returned a Pro plan with
-a 500 req/min limit.
+Run from the project directory. The CLI and web UI share selection, exit and sizing rules with the backtester.
 
-## How CoinGecko API is used
+```sh
+python cli.py --demo --rank trend --hold-days 14 --stop-loss-pct 10 --take-profit-pct 25 --trailing-stop-pct 12 --rebalance-days 4 --output strategy.json
+python cli.py --paper --rank trend --stop-loss-pct 10 --take-profit-pct 25 --trailing-stop-pct 12 --rebalance-days 2 --ledger tmp/paper-ledger.json
+python cli.py --paper --rank trend --stop-loss-pct 10 --take-profit-pct 25 --trailing-stop-pct 12 --rebalance-days 2 --ledger tmp/paper-ledger.json --loop
+```
 
-| Endpoint | Use |
-| --- | --- |
-| /onchain/networks/solana/tokens/{SOL,USDC,USDT}/pools?page=N | Cohort census: every listed pool for the three quote assets |
-| /onchain/networks/solana/pools/{address}/ohlcv/day | Per-pool daily candles (include_empty_intervals=true) |
-| /onchain/networks/solana/pools?page=N and /new_pools | Live universe sample |
-| /onchain/networks/solana/trending_pools?page=N | Evidence only: overlap check at build |
-| /coins/solana/market_chart | SOL close-to-close move for attribution |
-| /key, /ping | Key tier and rate limit |
+The first paper tick samples the first listing page for each quote token and buys at the latest completed UTC candle close. Later ticks fetch current onchain candles for candidates and every held pool, including holdings absent from current listings. They evaluate stop and target touches, scheduled liquidation, rebalancing and new entries. Each fill records its candle timestamp, observation time, address, price, notional, slippage, fee and cash delta. Sell fills include realized PnL. The ledger also stores cash, open positions and marked equity. Same-day retries return the saved ledger. Settings are fixed for each ledger. Use another `--ledger` path to run another configuration.
 
-The saved snapshot in fixtures/cohort_t0.json was built by
-`python tools/build_cohort.py` on 2026-12-05. Most pools carry 5 daily candles
-(2026-10-22..26); each pool entry also keeps its last traded day. Fixtures are
-generated, never hand-edited. `fixtures/trending_at_build.json` records the
-trending-200 list captured at the same moment, so the overlap is reproducible.
+`--loop` checks every 60 seconds until Ctrl-C and retries temporary CoinGecko failures. After downtime it processes held-position exits from completed candle history and starts any new sleeve at the current completed close. It skips entries at missed historical boundaries. Entry and touch fills use daily-price proxies, so a fill timestamp can precede the recorded observation time. A positive-volume close is carried for quiet holding marks. An unavailable scheduled exit receives zero recovery.
 
-## How Solana is used
+In the UI choose **Paper ledger tick** and submit **Tick paper ledger**. It writes the project-local ignored `tmp/paper-ledger.json`. **Export JSON** downloads the ledger including simulated fills. Keep the same settings when resuming this file. The CLI can poll continuously with `--loop`. Ledger writes use atomic replacement and an OS file lock. Upstream errors preserve the saved state. A corrupt or incompatible ledger returns an error. Keep each ledger on one operating system when multiple processes share it.
 
-All pool addresses, timestamps, volumes and OHLCV come from the Solana network
-on the CoinGecko onchain API. Each fill is a constant-product-swap-sized order
-against the entry-day pool volume. The backtest is paper-only: no wallet
-connection or signing, which the bounty rules explicitly permit.
+The live verification recorded five simulated buys, $99.6988 marked equity after entry costs, and five fills again on immediate retry. Newly entered positions require future completed UTC candles for live sell verification. Synthetic tests cover realized sells and restarts.
+
+### CoinGecko API
+
+Set `COINGECKO_API_KEY` in the process environment or a local ignored `.env`. Keyed runs probe `/ping`; the client uses the Pro base/header for a paid key and the Demo base/header for a Demo key. The verification key authenticated at `https://pro-api.coingecko.com/api/v3` using `x-cg-pro-api-key`; `GET /key` reported plan label `Other` and 500 requests/minute. No key is shipped or sent to the browser.
+
+| Endpoint | Purpose |
+|---|---|
+| `/onchain/networks/solana/tokens/{address}/pools?page=N` | Enumerate current pool candidates containing each token |
+| `/onchain/networks/solana/pools/{address}/ohlcv/day` | Per-pool base-token USD OHLCV, including empty intervals |
+| `/coins/solana/market_chart` (live) or `/market_chart/range` (fixed historical dates) | SOL benchmark at UTC close instants |
+| `/onchain/networks/solana/trending_pools` | Evidence of overlap only; never used for selection |
+| `/ping`, `/key` | Authentication / paid-key usage |
+
+Rebuild the **bounded** fixture with `python tools/build_cohort.py --pages 200 --cache tmp/build`. Omitting `--pages` enumerates to empty pages on every token; this can be extremely expensive. Failed pages or histories abort instead of masquerading as empty data. A rebuild against a changing listing will not have identical membership. For repeated runs on this exact sample, use the committed fixture.
 
 ## Screenshots
 
-Saved cohort, "Only pools launched that day" holding the dead pool
-(Playwright, 2026-12-05):
+Trend signal, a 14-day window, SL 10%, TP 25%, trailing 12% and four-day rebalancing. Both sequential-window outcomes are visible.
 
-![Result with equity curve, attribution and positions](docs/screenshot-desktop.png)
+![Daily-candle strategy run](docs/screenshot-desktop.png)
 
-The saved cohort, 390px wide: the form, metrics and dashboard tables stack;
-the universe table keeps its columns in a scrollable box.
+The same strategy run in dark mode.
 
-![Mobile stacked layout](docs/screenshot-mobile.png)
+![Strategy in dark mode](docs/screenshot-dark.png)
 
-Dark colour scheme, volume-ranked saved cohort.
+The equity chart at a 358px viewport.
 
-![Dark mode](docs/screenshot-dark.png)
+![Mobile equity curve](docs/screenshot-mobile.png)
 
-## Demo script
+A real CoinGecko paper tick with simulated fills in the local ledger.
 
-`demo.sh` runs the tests, the CLI report and the local web UI. No video is
-bundled; record the terminal and browser while running it.
+![Live paper ledger](docs/screenshot-paper.png)
 
-## Tests
+## Verification
 
-```bash
-python -m pytest -q
-```
+`python -m pytest -q` covers candle timing, carried marks, gap and ambiguous exits, causal trailing levels and multi-day selection, rebalance funding, per-pool impact, quote-aware attribution, sequential windows, malformed payloads, strict JSON, ledger idempotence, atomic-write recovery, lock contention and upstream retries. `node --check web/app.js` checks browser syntax. Playwright drives strategy settings and a real paper tick, verifies same-day retry, switches back to historical results, checks 358px overflow and captures the screenshots above.
 
-48 tests. The ones that guard the headline claims:
-
-- the cohort is a census of the listing and most of it is **not** in today's
-  trending list;
-- a pool that is dead at exit is kept and marked, and a quiet day followed by
-  trading is **not** called dead;
-- entry and exit are the closes of the candles ending at t0 and t1, not the
-  candles starting there;
-- SOL attribution uses those closes (about -2.68 on the saved run, not -5.31);
-- attribution components are direct and reconcile;
-- cash never goes negative at a tiny budget and high fees;
-- the live window drops the in-progress UTC day and is reproducible;
-- every bad request (negative/zero/1e309 budget, top=0, hold beyond the
-  cohort, live as a string, bad rank) is a 400 with a readable error, and a
-  zero-match run is reported as a failure, never as success;
-- the API payload parses as strict JSON (no NaN or Infinity).
+Historical preset results and live paper fills are exploratory simulation. Actual order execution, intraday order-book liquidity and a multi-day prospective live sell remain unverified.

@@ -1,19 +1,14 @@
-"""One-round, survivorship-aware Solana pool backtester.
+"""Daily per-pool paper backtest with simultaneous, cash-funded entries.
 
-Every fill is priced from the pool's own daily candles.  Entry is the close of
-the last candle that finished at t0; exit is the close of the last candle that
-finished at t0 + hold_days.  A pool that stops trading is kept and valued at
-its last observed close, never deleted.
-
-Position sizing never looks forward: the cap is 2% of the USD volume that the
-pool actually traded in the entry candle.  There is no historical reserve
-snapshot, so none is invented.
+Missing exit-day trading receives zero recovery. This is a conservative
+liquidation assumption, not proof that an asset has zero economic value.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, replace
 
-from cgdata import Candle, Pool, candle_ending_at
+from cgdata import Candle, Pool, QUOTE_TOKENS, candle_ending_at
 
 
 @dataclass(frozen=True)
@@ -24,7 +19,12 @@ class BacktestConfig:
     fee_rate: float = 0.003               # taker fee per side
     hold_days: int = 4
     top_n: int = 5
-    rank: str = "volume"                  # volume | momentum | reversal
+    rank: str = "volume"                  # volume | momentum | reversal | trend
+    min_active_days: int = 1              # positive-volume days in preceding week
+    stop_loss: float = 0.0
+    take_profit: float = 0.0
+    trailing_stop: float = 0.0
+    rebalance_days: int = 0
 
 
 @dataclass
@@ -41,6 +41,9 @@ class Position:
     fee_usd: float
     no_trades_at_exit: bool
     dead: bool
+    entry_ts: int = 0
+    exit_ts: int = 0
+    exit_reason: str = "deadline"
 
 
 @dataclass
@@ -75,7 +78,7 @@ def slippage_usd(order_usd: float, liquidity_usd: float) -> float:
 
 
 def _rank_key(cfg: BacktestConfig):
-    if cfg.rank == "momentum":
+    if cfg.rank in ("momentum", "trend"):
         return lambda p: (p.momentum is None, -(p.momentum or 0.0), -p.volume_usd)
     if cfg.rank == "reversal":
         return lambda p: (p.momentum is None, p.momentum or 0.0, -p.volume_usd)
@@ -83,21 +86,174 @@ def _rank_key(cfg: BacktestConfig):
 
 
 def _exit_for(candles: list[Candle], t1: int) -> tuple[Candle | None, float]:
-    """(exit-day candle, mark price).  Only the candle covering the exit day
-    counts as the exit candle; if it does not exist the pool stopped trading."""
+    """Return the exact exit-day candle and its realizable price proxy.
+    A missing or zero-volume candle receives zero recovery."""
     exit_c = next((c for c in candles if c.ts == t1 - 86400), None)
-    if exit_c and exit_c.close > 0:
+    if exit_c and exit_c.close > 0 and exit_c.volume > 0:
         return exit_c, exit_c.close
-    last = candle_ending_at(candles, t1)
-    if last and last.close > 0:
-        return None, last.close
-    return None, 0.0
+    return exit_c, 0.0
+
+
+def buy_cost(available: float, liquidity: float, cfg: BacktestConfig) -> tuple[float, float, float, float]:
+    order = min(available / (1 + cfg.fee_rate), liquidity * cfg.max_position_fraction)
+    for _ in range(8):
+        cost = order + slippage_usd(order, liquidity) + order * cfg.fee_rate
+        if cost <= available:
+            break
+        order *= max(0.0, (available - 1e-12) / cost)
+    slip, fee = slippage_usd(order, liquidity), order * cfg.fee_rate
+    cost = order + slip + fee
+    if cost > available:
+        raise AssertionError("order cost exceeded available cash")
+    return order, slip, fee, cost
+
+
+def select_pools(pools: list[Pool], candles_by_pool: dict[str, list[Candle]],
+                 t0: int, cfg: BacktestConfig) -> tuple[list[Pool], list[Pool]]:
+    eligible = []
+    entry_traders = []
+    for pool in pools:
+        candles = candles_by_pool.get(pool.address, [])
+        entry = candle_ending_at(candles, t0)
+        active_days = sum(c.volume > 0 for c in candles if t0 - 7 * 86400 <= c.ts < t0)
+        if not entry or entry.ts != t0 - 86400 or entry.close <= 0 or entry.volume <= 0:
+            continue
+        previous = candle_ending_at(candles, t0 - 86400)
+        momentum = entry.close / previous.close - 1 if previous and previous.close > 0 else None
+        pool = replace(pool, price_usd=entry.close, volume_usd=entry.volume, momentum=momentum)
+        entry_traders.append(pool)
+        if cfg.rank == "trend":
+            history = {c.ts: c for c in candles if t0 - 4 * 86400 <= c.ts < t0}
+            window = [history.get(t0 - d * 86400) for d in (4, 3, 2, 1)]
+            if any(c is None or c.close <= 0 or c.volume <= 0 for c in window):
+                continue
+            momentum = entry.close / window[0].close - 1
+            if momentum <= 0 or entry.volume <= sum(c.volume for c in window[:-1]) / 3:
+                continue
+            pool = replace(pool, momentum=momentum)
+        if (entry.volume >= cfg.min_volume_usd and active_days >= cfg.min_active_days
+                and not pool.stable_pair):
+            eligible.append(pool)
+    selected = []
+    assets = set()
+    for pool in sorted(eligible, key=_rank_key(cfg)):
+        asset = pool.base_token or pool.symbols()[0]
+        if asset in assets:
+            continue
+        assets.add(asset)
+        selected.append(pool)
+        if len(selected) == cfg.top_n:
+            break
+    return entry_traders, selected
+
+
+def exit_plan(candles: list[Candle], entry_ts: int, deadline: int,
+              entry_price: float, cfg: BacktestConfig) -> tuple[Candle | None, float, int, str]:
+    """Use prior-candle highs for trailing stops; adverse touch wins ambiguous bars."""
+    peak = entry_price
+    target = entry_price * (1 + cfg.take_profit) if cfg.take_profit else math.inf
+    for c in sorted(candles, key=lambda c: c.ts):
+        if c.ts < entry_ts or c.ts >= deadline or c.volume <= 0 or c.close <= 0:
+            continue
+        stop, reason = 0.0, "stop-loss"
+        if cfg.stop_loss:
+            stop = entry_price * (1 - cfg.stop_loss)
+        if cfg.trailing_stop and (not cfg.stop_loss or peak * (1 - cfg.trailing_stop) > stop):
+            stop, reason = peak * (1 - cfg.trailing_stop), "trailing-stop"
+        has_stop = bool(cfg.stop_loss or cfg.trailing_stop)
+        if has_stop and c.open <= stop:
+            return c, c.open, c.ts + 86400, reason
+        if c.open >= target:
+            return c, c.open, c.ts + 86400, "take-profit"
+        if has_stop and c.low <= stop:
+            return c, stop, c.ts + 86400, reason
+        if c.high >= target:
+            return c, target, c.ts + 86400, "take-profit"
+        peak = max(peak, c.high)
+    c, price = _exit_for(candles, deadline)
+    return c, price, deadline, "deadline"
+
+
+def universe_rows(pools, candles_by_pool, t1):
+    universe = []
+    for pool in pools:
+        candles = candles_by_pool.get(pool.address, [])
+        entry_price = pool.price_usd
+        exit_c, exit_price = _exit_for(candles, t1)
+        no_trades_at_exit = exit_c is None or exit_c.volume <= 0
+        dead = (no_trades_at_exit and pool.last_trade_ts is not None and pool.last_trade_ts < t1
+                and (pool.observed_until is None or pool.observed_until > t1))
+        universe.append({
+            "pool": pool.name,
+            "address": pool.address,
+            "created_at": pool.created_at,
+            "volume_usd": pool.volume_usd,
+            "entry": entry_price,
+            "exit": exit_price,
+            "return_pct": (exit_price / entry_price - 1) * 100 if entry_price else 0.0,
+            "status": "died" if dead else ("no trades at exit" if no_trades_at_exit else "traded"),
+            "dead": dead,
+        })
+
+    return universe
+
+
+def _rebalanced(pools, market, candles, cfg):
+    cash = cfg.budget_usd
+    positions, curve = [], []
+    traders, _ = select_pools(pools, candles, market[0].ts, cfg)
+    universe = universe_rows(traders, candles, market[-1].ts)
+    attribution = {k: 0.0 for k in ("sol_market_usd", "pool_price_usd", "slippage_usd", "fees_usd", "total_usd")}
+    for offset in range(0, cfg.hold_days, cfg.rebalance_days):
+        window = market[offset:offset + cfg.rebalance_days + 1]
+        if cash <= 1e-9:
+            part = None
+        else:
+            try:
+                part = run(pools, window, candles, replace(cfg, budget_usd=cash,
+                           hold_days=len(window) - 1, rebalance_days=0))
+            except ValueError as e:
+                if "No pools matched" not in str(e):
+                    raise
+                part = None
+        marks = [{"ts": c.ts, "equity_usd": cash} for c in window]
+        if part:
+            cash = part.equity_usd
+            positions.extend(part.positions)
+            for p in part.positions:
+                if p.exit_reason == "deadline" and p.exit_ts < market[-1].ts:
+                    p.exit_reason = "rebalance"
+            marks = part.equity_curve
+            for key in attribution:
+                attribution[key] += part.attribution[key]
+        if curve:
+            curve.pop()  # The boundary includes the next round's entry costs.
+        curve.extend(marks)
+    return Result(cfg.budget_usd, cash, cash, market[-1].close / market[0].close - 1,
+                  len(universe), sum(u["dead"] for u in universe), positions, attribution, curve, universe)
 
 
 def run(pools: list[Pool], market: list[Candle],
         candles_by_pool: dict[str, list[Candle]] | None = None,
         cfg: BacktestConfig = BacktestConfig()) -> Result:
-    """Buy the ranked eligible pools at the t0 close, sell at the t1 close."""
+    """Cash-funded daily-candle simulation with optional exits and rebalancing."""
+    for value in (cfg.budget_usd, cfg.min_volume_usd, cfg.max_position_fraction, cfg.fee_rate):
+        if not math.isfinite(value) or value < 0:
+            raise ValueError("budget, volume, position fraction and fee must be finite and nonnegative")
+    if cfg.budget_usd <= 0 or not 0 <= cfg.fee_rate <= 0.05:
+        raise ValueError("budget must be positive and fee must be between 0 and 5% per side")
+    if not 0 < cfg.max_position_fraction <= 1 or cfg.top_n < 1:
+        raise ValueError("position fraction must be in (0, 1] and top_n must be positive")
+    if cfg.rank not in ("volume", "momentum", "reversal", "trend") or not 1 <= cfg.min_active_days <= 7:
+        raise ValueError("invalid rank or minimum active days")
+    for fraction in (cfg.stop_loss, cfg.take_profit, cfg.trailing_stop):
+        if not math.isfinite(fraction) or not 0 <= fraction <= 1:
+            raise ValueError("exit fractions must be finite and between 0 and 1")
+    for days in (cfg.hold_days, cfg.top_n, cfg.min_active_days, cfg.rebalance_days):
+        if isinstance(days, bool) or not isinstance(days, int):
+            raise ValueError("day counts and top_n must be integers")
+    if cfg.rebalance_days < 0:
+        raise ValueError("rebalance_days must be nonnegative")
     if cfg.hold_days < 1:
         raise ValueError("hold_days must be at least 1")
     if len(market) != cfg.hold_days + 1:
@@ -105,15 +261,15 @@ def run(pools: list[Pool], market: list[Candle],
     t0, t1 = market[0].ts, market[-1].ts
     if t1 - t0 != cfg.hold_days * 86400:
         raise ValueError("market window must be exactly hold_days calendar days")
-    if market[0].close <= 0:
-        raise ValueError("market entry price must be positive")
+    if any(c.ts != t0 + i * 86400 or not math.isfinite(c.close) or c.close <= 0
+           for i, c in enumerate(market)):
+        raise ValueError("market must have consecutive daily positive finite closes")
     market_return = market[-1].close / market[0].close - 1
 
     candles_by_pool = candles_by_pool or {}
-    eligible = [p for p in pools
-                if p.volume_usd >= cfg.min_volume_usd and p.price_usd > 0
-                and not p.stable_pair]
-    selected = sorted(eligible, key=_rank_key(cfg))[:cfg.top_n]
+    if cfg.rebalance_days:
+        return _rebalanced(pools, market, candles_by_pool, cfg)
+    pools, selected = select_pools(pools, candles_by_pool, t0, cfg)
     if not selected:
         raise ValueError("No pools matched your filters: lower the minimum volume, "
                          "or choose another cohort")
@@ -123,42 +279,23 @@ def run(pools: list[Pool], market: list[Candle],
     per_pool = cfg.budget_usd / len(selected)
     for pool in selected:
         candles = candles_by_pool.get(pool.address, [])
-        entry_c = candle_ending_at(candles, t0)
-        if not entry_c or entry_c.close <= 0:
-            continue
-        entry_price = entry_c.close
-        exit_c, mark = _exit_for(candles, t1)
-        exit_price = mark if mark > 0 else entry_price
+        entry_price = pool.price_usd
+        exit_c, exit_price, exit_ts, exit_reason = exit_plan(candles, t0, t1, entry_price, cfg)
         no_trades_at_exit = exit_c is None or exit_c.volume <= 0
-        dead = no_trades_at_exit and (pool.last_trade_ts is None or pool.last_trade_ts < t1)
+        dead = (no_trades_at_exit and pool.last_trade_ts is not None and pool.last_trade_ts < t1
+                and (pool.observed_until is None or pool.observed_until > t1))
 
         liquidity = pool.volume_usd
-        cap = min(per_pool / (1 + cfg.fee_rate), liquidity * cfg.max_position_fraction)
-        order = cap
-        for _ in range(8):
-            cost = order + slippage_usd(order, liquidity) + order * cfg.fee_rate
-            if cost <= cash:
-                break
-            if cost <= 0:
-                order = 0.0
-                break
-            order *= max(0.0, (cash - 1e-12) / cost)
+        available = min(cash, per_pool)
+        order, entry_slip, entry_fee, entry_cost = buy_cost(available, liquidity, cfg)
         if order <= 1e-9:
             continue
-        entry_slip = slippage_usd(order, liquidity)
-        entry_fee = order * cfg.fee_rate
-        entry_cost = order + entry_slip + entry_fee
-        if entry_cost > cash + 1e-6:
-            raise AssertionError("order cost exceeded available cash")
         cash -= entry_cost
 
         sell_order = order * (exit_price / entry_price)
-        exit_slip = slippage_usd(sell_order, liquidity)
+        exit_slip = slippage_usd(sell_order, exit_c.volume) if exit_c and exit_c.volume > 0 else 0.0
         exit_fee = sell_order * cfg.fee_rate
         proceeds = sell_order - exit_slip - exit_fee
-        cash += proceeds
-        if cash < -1e-6:
-            raise AssertionError("cash went negative")
 
         positions.append(Position(
             pool=pool,
@@ -173,11 +310,16 @@ def run(pools: list[Pool], market: list[Candle],
             fee_usd=entry_fee + exit_fee,
             no_trades_at_exit=no_trades_at_exit,
             dead=dead,
+            entry_ts=t0, exit_ts=exit_ts, exit_reason=exit_reason,
         ))
 
+    cash_after_entry = cash
+    cash += sum(p.proceeds_usd for p in positions)
     gross_pool = sum(p.amount_usd * p.pool_return for p in positions)
-    sol_market = sum(p.amount_usd * market_return for p in positions)
-    pool_price = sum(p.amount_usd * (p.pool_return - market_return) for p in positions)
+    sol_market = sum(p.amount_usd * (market[(p.exit_ts - t0) // 86400].close / market[0].close - 1) for p in positions
+                     if p.pool.quote_token == QUOTE_TOKENS["SOL"]
+                     or (not p.pool.quote_token and p.pool.symbols()[1] == "SOL"))
+    pool_price = gross_pool - sol_market
     slippage = -sum(p.slippage_usd for p in positions)
     fees = -sum(p.fee_usd for p in positions)
     total = sum(p.pnl_usd for p in positions)
@@ -186,7 +328,6 @@ def run(pools: list[Pool], market: list[Candle],
     if abs((sol_market + pool_price) - gross_pool) > 1e-6:
         raise AssertionError("market and pool attribution do not reconcile")
 
-    cash_after_entry = cfg.budget_usd - sum(p.entry_cost_usd for p in positions)
     curve: list[dict] = []
     for d in range(cfg.hold_days + 1):
         ts = t0 + d * 86400
@@ -197,31 +338,17 @@ def run(pools: list[Pool], market: list[Candle],
         else:
             equity = cash_after_entry
             for p in positions:
-                mark = candle_ending_at(candles_by_pool.get(p.pool.address, []), ts)
-                price = mark.close if mark and mark.close > 0 else p.entry_price
+                if p.exit_ts <= ts:
+                    equity += p.proceeds_usd
+                    continue
+                traded = [c for c in candles_by_pool.get(p.pool.address, [])
+                          if c.ts < ts and c.volume > 0 and c.close > 0]
+                last = max(traded, key=lambda c: c.ts) if traded else None
+                price = last.close if last else p.entry_price
                 equity += p.amount_usd * price / p.entry_price
         curve.append({"ts": ts, "equity_usd": equity})
 
-    universe = []
-    for pool in pools:
-        candles = candles_by_pool.get(pool.address, [])
-        entry_c = candle_ending_at(candles, t0)
-        exit_c, mark = _exit_for(candles, t1)
-        entry_price = entry_c.close if entry_c and entry_c.close > 0 else pool.price_usd
-        exit_price = mark if mark > 0 else entry_price
-        no_trades_at_exit = exit_c is None or exit_c.volume <= 0
-        dead = no_trades_at_exit and (pool.last_trade_ts is None or pool.last_trade_ts < t1)
-        universe.append({
-            "pool": pool.name,
-            "address": pool.address,
-            "created_at": pool.created_at,
-            "volume_usd": pool.volume_usd,
-            "entry": entry_price,
-            "exit": exit_price,
-            "return_pct": (exit_price / entry_price - 1) * 100 if entry_price else 0.0,
-            "status": "died" if dead else ("no trades at exit" if no_trades_at_exit else "traded"),
-            "dead": dead,
-        })
+    universe = universe_rows(pools, candles_by_pool, t1)
 
     return Result(
         budget_usd=cfg.budget_usd,
@@ -263,6 +390,11 @@ def report(result: Result) -> dict:
                          for c in result.equity_curve],
         "positions": [{
             "pool": p.pool.name,
+            "entry_ts": p.entry_ts,
+            "exit_ts": p.exit_ts,
+            "exit_reason": p.exit_reason,
+            "base_token": p.pool.base_token,
+            "quote_token": p.pool.quote_token,
             "address": p.pool.address,
             "amount_usd": round(p.amount_usd, 2),
             "entry": _sig(p.entry_price),

@@ -36,15 +36,17 @@ def mk_pool(addr, name, price, volume, momentum=None, last=None):
 # The saved cohort: construction, timing, deaths
 # ---------------------------------------------------------------------------
 
-def test_cohort_is_a_census_not_todays_trending_list():
+def test_cohort_is_labelled_with_listing_coverage():
     meta = cohort_meta()
     trending = set(fixture("trending_at_build.json")["addresses"])
     pools = load_fixture_pools()
     overlap = sum(1 for p in pools if p.address in trending)
     assert len(pools) > 500
-    assert len(trending) == 200
+    assert 0 < len(trending) <= 200
     assert overlap / len(pools) < 0.5
     assert meta["checks"]["not_in_trending"] > 1000
+    assert meta["listing_complete"] is False
+    assert all(v["pages_read"] == 200 for v in meta["listing_coverage"].values())
 
 
 def test_cohort_carries_observed_deaths_not_a_quiet_day():
@@ -73,7 +75,7 @@ def test_new_pool_cohort_holds_a_pool_that_died():
     new = [p for p in pools if (p.created_at or "")[:10] == meta["snapshot_day"]]
     assert len(new) >= 3
     result = run(new, market, {p.address: candles[p.address] for p in new},
-                 BacktestConfig(hold_days=hold, top_n=10))
+                 BacktestConfig(hold_days=hold, top_n=50, min_volume_usd=0))
     assert result.dead_pools_held >= 1
     assert any(p.dead and p.no_trades_at_exit for p in result.positions)
 
@@ -93,7 +95,7 @@ def test_fixture_entry_attributes_are_the_entry_candle():
 def test_fixture_has_no_present_day_snapshot_attributes():
     allowed = {"name", "address", "created_at", "dex", "entry_price",
                "entry_volume_usd", "momentum", "last_trade_ts", "dead_at_exit",
-               "candles"}
+               "candles", "base_token", "quote_token"}
     for p in fixture("cohort_t0.json")["pools"].values():
         assert set(p) == allowed
 
@@ -103,19 +105,17 @@ def test_saved_market_window_is_calendar_days_and_close_to_close():
     market = fixture_market()
     assert market[0].ts == t0
     assert market[-1].ts == t0 + hold * DAY
-    assert (market[-1].close / market[0].close - 1) == pytest.approx(-0.0269, abs=0.0005)
+    assert (market[4].close / market[0].close - 1) == pytest.approx(-0.0269, abs=0.0005)
 
 
 def test_saved_sol_attribution_uses_the_fill_closes():
     t0, hold = cohort_t0()
     result = run(load_fixture_pools(), fixture_market(), fixture_candles(),
                  BacktestConfig(hold_days=hold))
-    invested = sum(p.amount_usd for p in result.positions)
-    assert result.market_return == pytest.approx(-0.0269, abs=0.0005)
+    invested = sum(p.amount_usd for p in result.positions if p.pool.symbols()[1] == "SOL")
     assert result.attribution["sol_market_usd"] == pytest.approx(
         invested * result.market_return, abs=1e-9)
-    # The old window reported about -$5.31 on a $100 budget; close-to-close is -$2.68.
-    assert -3.0 < result.attribution["sol_market_usd"] < -2.0
+    assert invested < sum(p.amount_usd for p in result.positions)
 
 
 def test_universe_returns_vary_by_pool_and_use_own_candles():
@@ -176,7 +176,7 @@ def test_hold_days_are_calendar_days_not_candle_indexes():
 def test_attribution_is_direct_pool_and_market_components():
     t0 = utc(2026, 3, 10)
     pool = mk_pool("p", "AAA / SOL", 100, 1e12)
-    candles = {"p": [mk_candle(t0 - DAY, 100), mk_candle(t0, 120)]}
+    candles = {"p": [mk_candle(t0 - DAY, 100, 1e12), mk_candle(t0, 120, 1e12)]}
     result = run([pool], mk_market(t0, [100, 105]), candles,
                  BacktestConfig(budget_usd=100, hold_days=1, top_n=1,
                                 fee_rate=0, max_position_fraction=1))
@@ -235,7 +235,8 @@ def test_rank_selects_volume_momentum_or_reversal():
     a = mk_pool("a", "A / SOL", 100, 1000, momentum=0.5)
     b = mk_pool("b", "B / SOL", 100, 2000, momentum=-0.5)
     c = mk_pool("c", "C / SOL", 100, 3000, momentum=None)
-    candles = {p: [mk_candle(t0 - DAY, 100), mk_candle(t0, 100)] for p in ("a", "b", "c")}
+    candles = {p.address: ([mk_candle(t0 - 2 * DAY, 100 / (1 + p.momentum))] if p.momentum is not None else [])
+               + [mk_candle(t0 - DAY, 100, p.volume_usd), mk_candle(t0, 100)] for p in (a, b, c)}
     market = mk_market(t0, [100, 100])
     picks = {}
     for rank in ("volume", "momentum", "reversal"):
@@ -331,7 +332,7 @@ BAD_PAYLOADS = [
     ("zero top", {"top": 0}),
     ("negative top", {"top": -5}),
     ("fractional top", {"top": 2.5}),
-    ("hold beyond saved cohort", {"hold_days": 10}),
+    ("hold beyond saved cohort", {"hold_days": 40}),
     ("negative volume", {"min_volume": -1}),
     ("live string", {"live": "false"}),
     ("live number", {"live": 1}),
@@ -371,14 +372,16 @@ def test_http_valid_demo_run_is_strict_json_and_complete(api_url):
     assert len(out["universe"]) == out["pools_in_universe"]
     assert len(out["equity_curve"]) == 5
     assert out["sol_return_pct"] == pytest.approx(-2.69, abs=0.01)
-    assert out["attribution_usd"]["sol_market_usd"] == pytest.approx(-2.68, abs=0.1)
+    sol_amount = sum(p["amount_usd"] for p in out["positions"] if p["quote_token"] == "So11111111111111111111111111111111111111112")
+    assert out["attribution_usd"]["sol_market_usd"] == pytest.approx(sol_amount * out["sol_return_pct"] / 100, abs=0.01)
+    assert len(out["walk_forward"]) == 7
     assert all("pnl_usd" in p and "return_pct" in p for p in out["positions"])
     assert sum(v for k, v in out["attribution_usd"].items() if k != "total_usd") == pytest.approx(
         out["attribution_usd"]["total_usd"], abs=0.01)
 
 
 def test_http_new_pool_cohort_shows_a_dead_holding(api_url):
-    code, raw = http_post(api_url, {"cohort": "new", "top": 10, "hold_days": 4})
+    code, raw = http_post(api_url, {"cohort": "new", "top": 50, "min_volume": 0, "hold_days": 4})
     assert code == 200
     out = json.loads(raw)
     assert out["dead_pools_held"] >= 1
@@ -497,3 +500,147 @@ def test_cohort_builder_keeps_entry_day_traders_and_observed_deaths():
     assert out["pools"]["q"]["dead_at_exit"] is False   # trades again after the quiet exit
     assert out["pools"]["a"]["entry_price"] == 2.0
     assert out["checks"]["pools"] == 3
+
+
+@pytest.mark.parametrize("quote,expected", [("USDC", 0), ("SOL", 5)])
+def test_sol_allocation_only_applies_to_sol_quote(quote, expected):
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / " + quote, 100, 1e12)
+    rows = {"p": [mk_candle(t0 - DAY, 100, 1e12), mk_candle(t0, 120, 1e12)]}
+    result = run([pool], mk_market(t0, [100, 105]), rows,
+                 BacktestConfig(hold_days=1, fee_rate=0))
+    assert result.attribution["sol_market_usd"] == pytest.approx(expected)
+    assert result.attribution["pool_price_usd"] == pytest.approx(20 - expected)
+
+
+def test_no_exit_trading_has_zero_recovery_even_if_it_resumes():
+    t0 = utc(2026, 3, 10)
+    for last in (t0 - DAY, t0 + 2 * DAY):
+        pool = mk_pool("p", "AAA / SOL", 10, 10000, last=last)
+        rows = {"p": [mk_candle(t0 - DAY, 10, 10000), mk_candle(t0, 10, 0)]}
+        result = run([pool], mk_market(t0, [100, 100]), rows, BacktestConfig(hold_days=1))
+        pos = result.positions[0]
+        assert pos.proceeds_usd == pos.exit_price == 0
+        assert pos.pool_return == -1
+        assert pos.dead == (last < t0 + DAY)
+        assert pos.pnl_usd == -pos.entry_cost_usd
+        assert result.cash_usd >= 0
+
+
+def test_simultaneous_entries_never_reuse_exit_proceeds():
+    t0 = utc(2026, 3, 10)
+    pools = [mk_pool(a, a + " / USDC", 1, 10000) for a in ("A", "B", "C")]
+    rows = {p.address: [mk_candle(t0 - DAY, 1, 10000), mk_candle(t0, 1000, 10000)] for p in pools}
+    result = run(pools, mk_market(t0, [100, 100]), rows,
+                 BacktestConfig(hold_days=1, fee_rate=.05))
+    assert sum(p.entry_cost_usd for p in result.positions) <= 100
+    assert all(p.entry_cost_usd <= 100 / 3 for p in result.positions)
+    assert all(p.proceeds_usd <= p.amount_usd * 1000 for p in result.positions)
+
+
+def test_selection_deduplicates_base_asset_across_venues_and_quotes():
+    from dataclasses import replace
+    t0 = utc(2026, 3, 10)
+    pools = [replace(mk_pool(a, n, 1, v), base_token=b) for a, n, v, b in
+             [("a", "SOL / USDC", 3000, "sol"), ("b", "SOL / USDT", 2000, "sol"),
+              ("c", "BTC / USDC", 1000, "token1"), ("d", "BTC / USDC", 500, "token2")]]
+    rows = {p.address: [mk_candle(t0 - DAY, 1, p.volume_usd), mk_candle(t0, 1)] for p in pools}
+    result = run(pools, mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1))
+    assert [p.pool.address for p in result.positions] == ["a", "c", "d"]
+
+
+def test_exit_impact_uses_exit_volume():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / USDC", 1, 1e8)
+    rows = {"p": [mk_candle(t0 - DAY, 1, 1e8), mk_candle(t0, 1, 1)]}
+    result = run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1, fee_rate=0))
+    assert result.positions[0].slippage_usd >= result.positions[0].amount_usd * .5
+
+
+def test_listing_enumerates_past_50_and_propagates_errors():
+    from cgdata import listed_pools, CoinGeckoError
+    class Listing:
+        def token_pools(self, token, page):
+            return [mk_pool(str(page), "X / SOL", 1, 1)] if page <= 52 else []
+    pools, coverage = listed_pools(Listing())
+    assert len(pools) == 52
+    assert all(v["exhausted"] and v["pages_read"] == 53 for v in coverage.values())
+    class Broken:
+        def token_pools(self, token, page):
+            raise CoinGeckoError("HTTP 429")
+    with pytest.raises(CoinGeckoError):
+        listed_pools(Broken())
+
+
+def test_malformed_ohlcv_payload_is_a_readable_failure(monkeypatch):
+    from cgdata import CoinGeckoError
+    client = Client(api_key="test")
+    monkeypatch.setattr(client, "get", lambda *a: {"data": {"attributes": {"ohlcv_list": [[1, 2]]}}})
+    with pytest.raises(CoinGeckoError, match="malformed"):
+        client.ohlcv("malformed-test")
+
+
+def test_http_upstream_errors_are_actionable_and_hide_raw_payload(api_url, monkeypatch):
+    from cgdata import CoinGeckoError
+    def broken(body):
+        raise CoinGeckoError("GET https://example.test/private failed HTTP 429")
+    monkeypatch.setattr("server.live_run", broken)
+    status, raw = http_post(api_url, {"live": True})
+    assert status == 503
+    assert "Saved cohort" in json.loads(raw)["error"]
+    assert b"https://" not in raw
+
+
+def test_active_day_guard_and_fee_validation():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / SOL", 1, 1000)
+    rows = {"p": [mk_candle(t0 - DAY, 1), mk_candle(t0, 1)]}
+    with pytest.raises(ValueError, match="No pools matched"):
+        run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1, min_active_days=3))
+    for payload in ({"fee_pct": 6}, {"fee_pct": "nan"}, {"min_active_days": 8}, {"start_day": 28}):
+        with pytest.raises(ValueError):
+            run_backtest(payload)
+
+
+@pytest.mark.parametrize("payload", [{}, {"data": None}, {"data": [{"type": "pool"}]}, {"data": [None]}])
+def test_malformed_listing_is_never_treated_as_an_empty_page(payload):
+    from cgdata import CoinGeckoError
+    with pytest.raises(CoinGeckoError, match="malformed"):
+        parse_pools(payload)
+
+
+def test_later_entry_round_rebuilds_volume_and_momentum_from_its_own_day():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / USDC", 1, 1000, momentum=100)
+    rows = {"p": [mk_candle(t0 - DAY, 10, 500), mk_candle(t0, 20, 1000), mk_candle(t0 + DAY, 30, 1000)]}
+    result = run([pool], mk_market(t0 + DAY, [1, 1]), rows, BacktestConfig(hold_days=1))
+    assert result.positions[0].pool.volume_usd == 1000
+    assert result.positions[0].pool.momentum == 1
+    assert result.positions[0].entry_price == 20
+
+
+def test_keyless_live_fails_before_network(monkeypatch, api_url):
+    monkeypatch.delenv("COINGECKO_API_KEY", raising=False)
+    monkeypatch.setattr("cgdata._load_env_key", lambda: None)
+    monkeypatch.setattr("cgdata.Client.get", lambda *a, **kw: pytest.fail("keyless network call"))
+    status, raw = http_post(api_url, {"live": True})
+    assert status == 503
+    assert "COINGECKO_API_KEY" in json.loads(raw)["error"]
+
+
+def test_stale_entry_day_is_not_an_investable_pool():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / SOL", 1, 1000)
+    rows = {"p": [mk_candle(t0 - 2 * DAY, 1), mk_candle(t0, 10)]}
+    with pytest.raises(ValueError, match="No pools matched"):
+        run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1))
+
+
+def test_live_quiet_exit_is_not_called_dead_without_followup():
+    from dataclasses import replace
+    t0 = utc(2026, 3, 10)
+    pool = replace(mk_pool("p", "AAA / SOL", 1, 1000, last=t0-DAY), observed_until=t0+DAY)
+    result = run([pool], mk_market(t0, [1, 1]), {"p": [mk_candle(t0-DAY, 1)]}, BacktestConfig(hold_days=1))
+    assert result.positions[0].no_trades_at_exit
+    assert not result.positions[0].dead
+    assert result.positions[0].proceeds_usd == 0

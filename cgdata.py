@@ -10,13 +10,16 @@ candle that starts at or after the fill instant.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import HTTPException
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -56,6 +59,9 @@ class Pool:
     momentum: float | None = None       # entry candle close vs prior close
     last_trade_ts: int | None = None    # last daily candle with any trade
     dex: str = ""
+    base_token: str = ""
+    quote_token: str = ""
+    observed_until: int | None = None   # exclusive end of completed-day observations
 
     def symbols(self) -> tuple[str, str]:
         parts = [p.strip().upper() for p in self.name.split("/")]
@@ -95,13 +101,14 @@ class Client:
 
     def __init__(self, api_key: str | None = None, timeout: int = 25, retries: int = 2):
         self.api_key = api_key or os.environ.get("COINGECKO_API_KEY") or _load_env_key()
-        # CG- keys are issued on the paid Pro/Analyst tiers. The public /ping
-        # rejects them, so never send one there.
+        # Probe /ping before a keyed live run; a prefix alone cannot verify a tier.
         self.pro = bool(self.api_key and self.api_key.startswith("CG-"))
         self.base = PRO_BASE if self.pro else PUBLIC_BASE
         self.header = "x-cg-pro-api-key" if self.pro else "x-cg-demo-api-key"
         self.timeout = timeout
         self.retries = retries
+        self._pace = threading.Lock()
+        self._next_request = 0.0
 
     def get(self, path: str, params: dict | None = None) -> dict:
         try:
@@ -110,7 +117,7 @@ class Client:
             text = str(e)
             # A Demo-tier key is also "CG-" shaped. If the paid base rejects
             # it, retry once on the public base instead of failing.
-            if not self.pro or ("HTTP 400" not in text and "HTTP 401" not in text):
+            if path != "/ping" or not self.pro or ("HTTP 400" not in text and "HTTP 401" not in text):
                 raise
             self.pro, self.base, self.header = False, PUBLIC_BASE, "x-cg-demo-api-key"
             return self._get(path, params)
@@ -119,21 +126,25 @@ class Client:
         url = self.base + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
-        headers = {"User-Agent": "degensurvivorship/1.0", "Accept": "application/json"}
+        headers = {"User-Agent": "market-data-client/1.0", "Accept": "application/json"}
         if self.api_key:
             headers[self.header] = self.api_key
         last = ""
         for attempt in range(self.retries + 1):
             try:
+                with self._pace:
+                    time.sleep(max(0.0, self._next_request - time.monotonic()))
+                    self._next_request = time.monotonic() + (0.16 if self.pro else 2.1)
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
                     return json.loads(r.read().decode())
+            except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                raise CoinGeckoError("CoinGecko returned invalid JSON") from e
             except urllib.error.HTTPError as e:
-                body = e.read(160).decode(errors="replace")
-                last = f"HTTP {e.code}: {body}"
+                last = f"HTTP {e.code}"
                 if e.code not in (429, 500, 502, 503, 504):
                     break
-            except (urllib.error.URLError, TimeoutError) as e:
+            except (urllib.error.URLError, TimeoutError, HTTPException) as e:
                 last = str(e)
             if attempt < self.retries:
                 time.sleep(2 ** attempt)
@@ -171,18 +182,32 @@ class Client:
     def pool(self, address: str) -> Pool:
         return parse_pool(self.get(f"/onchain/networks/{NETWORK}/pools/{address}")["data"])
 
-    def ohlcv(self, address: str, limit: int = 500, timeframe: str = "day") -> list[Candle]:
-        key = (address, limit, timeframe)
+    def ohlcv(self, address: str, limit: int = 500, timeframe: str = "day",
+              before_timestamp: int | None = None) -> list[Candle]:
+        key = (address, limit, timeframe, before_timestamp)
         now = time.time()
         with _OHLCV_LOCK:
             hit = _OHLCV_CACHE.get(key)
             if hit and hit[0] > now:
                 return list(hit[1])
         path = f"/onchain/networks/{NETWORK}/pools/{address}/ohlcv/{timeframe}"
-        rows = self.get(path, {"aggregate": 1, "limit": limit, "currency": "usd",
-                               "include_empty_intervals": "true"})["data"]["attributes"]["ohlcv_list"]
-        candles = sorted((Candle(*row[:6]) for row in rows), key=lambda c: c.ts)
+        params = {"aggregate": 1, "limit": limit, "currency": "usd",
+                  "token": "base", "include_empty_intervals": "true"}
+        if before_timestamp is not None:
+            params["before_timestamp"] = before_timestamp
+        try:
+            rows = self.get(path, params)["data"]["attributes"]["ohlcv_list"]
+            candles = sorted((Candle(*row[:6]) for row in rows), key=lambda c: c.ts)
+            if any(not all(math.isfinite(v) and v >= 0 for v in
+                           (c.ts, c.open, c.high, c.low, c.close, c.volume))
+                   or c.low > min(c.open, c.close) or c.high < max(c.open, c.close)
+                   or c.low > c.high for c in candles):
+                raise ValueError("non-finite or negative candle")
+        except (KeyError, TypeError, ValueError) as e:
+            raise CoinGeckoError("CoinGecko returned malformed pool candles") from e
         with _OHLCV_LOCK:
+            if len(_OHLCV_CACHE) >= 1024:
+                _OHLCV_CACHE.clear()
             _OHLCV_CACHE[key] = (now + _OHLCV_TTL, candles)
         return list(candles)
 
@@ -193,7 +218,8 @@ class Client:
 
 def _num(v) -> float:
     try:
-        return float(v)
+        value = float(v)
+        return value if math.isfinite(value) else 0.0
     except (TypeError, ValueError):
         return 0.0
 
@@ -209,11 +235,19 @@ def parse_pool(obj: dict) -> Pool:
         price_usd=_num(a.get("base_token_price_usd")),
         volume_usd=_num((a.get("volume_usd") or {}).get("h24")),
         dex=dex,
+        base_token=((rel.get("base_token", {}).get("data") or {}).get("id", "")).removeprefix("solana_"),
+        quote_token=((rel.get("quote_token", {}).get("data") or {}).get("id", "")).removeprefix("solana_"),
     )
 
 
 def parse_pools(payload: dict) -> list[Pool]:
-    return [parse_pool(p) for p in payload.get("data", []) if p.get("type") == "pool"]
+    try:
+        rows = payload["data"]
+        if not isinstance(rows, list):
+            raise ValueError("pool data must be a list")
+        return [parse_pool(p) for p in rows if p.get("type") == "pool"]
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise CoinGeckoError("CoinGecko returned malformed pool listings") from e
 
 
 # ---------------------------------------------------------------------------
@@ -228,8 +262,13 @@ def fixture(name: str) -> dict:
         return json.load(f)
 
 
-def _cohort() -> dict:
+@lru_cache(maxsize=1)
+def _cohort_at(mtime_ns: int) -> dict:
     return fixture(COHORT)
+
+
+def _cohort() -> dict:
+    return _cohort_at((FIXTURES / COHORT).stat().st_mtime_ns)
 
 
 def cohort_meta() -> dict:
@@ -254,6 +293,9 @@ def load_fixture_pools() -> list[Pool]:
         momentum=r.get("momentum"),
         last_trade_ts=r.get("last_trade_ts"),
         dex=r.get("dex", ""),
+        base_token=r.get("base_token", ""),
+        quote_token=r.get("quote_token", ""),
+        observed_until=c.get("observed_until_ts"),
     ) for a, r in c["pools"].items()]
 
 
@@ -326,32 +368,32 @@ QUOTE_TOKENS = {
 }
 
 
-def live_candidates(client: Client, pages: int = 5, token_pages: int = 1,
-                    workers: int = 6) -> list[Pool]:
-    """A present-day venue sample. It is survivor-only by construction: a pool
-    GeckoTerminal has removed cannot appear here. The saved cohort is the
-    survivorship test; this is for fresh numbers only."""
-    jobs = [("pools", page) for page in range(1, pages + 1)]
-    jobs += [(token, page) for token in QUOTE_TOKENS.values()
-             for page in range(1, token_pages + 1)]
-
-    def fetch(job):
-        kind, page = job
-        try:
-            if kind == "pools":
-                return client.pools(page)
-            if kind == "new":
-                return client.new_pools(page)
-            return client.token_pools(kind, page)
-        except CoinGeckoError:
-            return []
-
-    seen: dict[str, Pool] = {}
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for batch in ex.map(fetch, jobs):
+def listed_pools(client: Client, pages: int = 0) -> tuple[list[Pool], dict]:
+    """Enumerate until an empty page, or return explicitly capped coverage."""
+    seen = {}
+    coverage = {}
+    for symbol, token in QUOTE_TOKENS.items():
+        page = 1
+        previous = None
+        while not pages or page <= pages:
+            batch = client.token_pools(token, page)
+            addresses = frozenset(p.address for p in batch)
+            if not batch:
+                break
+            if addresses == previous:
+                raise CoinGeckoError("Listing pagination repeated a page; enumeration is incomplete")
+            previous = addresses
             for pool in batch:
                 seen[pool.address] = pool
-    return list(seen.values())
+            page += 1
+        coverage[symbol] = {"pages_read": page if not batch else page - 1,
+                            "exhausted": not batch}
+    return list(seen.values()), coverage
+
+
+def live_candidates(client: Client, pages: int = 10) -> list[Pool]:
+    """A labelled 10-page-per-token current listing sample."""
+    return listed_pools(client, pages)[0]
 
 
 def pools_with_candles(client: Client, pools: list[Pool], t0: int, t1: int,
@@ -361,10 +403,7 @@ def pools_with_candles(client: Client, pools: list[Pool], t0: int, t1: int,
     limit = max(30, int((now - t0) // DAY) + 3)
 
     def fetch(pool):
-        try:
-            return pool, client.ohlcv(pool.address, limit=limit)
-        except CoinGeckoError:
-            return pool, []
+        return pool, client.ohlcv(pool.address, limit=limit)
 
     out_pools: list[Pool] = []
     out_candles: dict[str, list[Candle]] = {}
@@ -372,7 +411,7 @@ def pools_with_candles(client: Client, pools: list[Pool], t0: int, t1: int,
         for pool, raw in ex.map(fetch, pools):
             candles = complete_candles(raw, now)
             entry = candle_ending_at(candles, t0)
-            if not entry or entry.close <= 0 or entry.volume <= 0:
+            if not entry or entry.ts != t0 - DAY or entry.close <= 0 or entry.volume <= 0:
                 continue
             prev = candle_ending_at(candles, t0 - DAY)
             nz = [c.ts for c in candles if c.volume > 0]
@@ -385,6 +424,9 @@ def pools_with_candles(client: Client, pools: list[Pool], t0: int, t1: int,
                 momentum=(entry.close / prev.close - 1) if prev and prev.close > 0 else None,
                 last_trade_ts=max(nz) if nz else None,
                 dex=pool.dex,
+                base_token=pool.base_token,
+                quote_token=pool.quote_token,
+                observed_until=latest_complete_midnight(now),
             ))
             out_candles[pool.address] = candles
     return out_pools, out_candles

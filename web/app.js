@@ -18,13 +18,16 @@ const modeHint = document.getElementById('mode-hint');
 const button = form.querySelector('button[type="submit"]');
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ATTR_LABELS = {
-  sol_market_usd: 'SOL market',
-  pool_price_usd: 'Pool price',
+  sol_market_usd: 'SOL quote benchmark allocation',
+  pool_price_usd: 'Remaining USD price change',
   slippage_usd: 'Slippage',
   fees_usd: 'Fees',
   total_usd: 'Total',
 };
 let universe = [];
+let currentRun = null;
+let comparisonRun = null;
+const chart = document.getElementById('equity-chart');
 
 const money = n => (n < 0 ? '-' : '') + '$' + Math.abs(Number(n)).toFixed(2);
 const compact = n => {
@@ -37,8 +40,8 @@ const compact = n => {
 const pct = n => (Number(n) > 0 ? '+' : '') + Number(n).toFixed(2) + '%';
 const price = n => (Number(n) === 0 ? '0' : Number(n).toPrecision(6));
 const day = ts => new Date(ts * 1000).toISOString().slice(0, 10);
-const statusText = s => s === 'died' ? 'died (last close)'
-  : s === 'no trades at exit' ? 'no trades at exit' : 'traded';
+const statusText = s => s === 'died' ? 'stopped trading · zero recovery'
+  : s === 'no trades at exit' ? 'no trades · zero recovery' : 'traded';
 
 function cell(row, tag, text, label) {
   const el = document.createElement(tag);
@@ -59,9 +62,9 @@ function renderMetrics(data) {
     ['Final equity', money(data.final_equity_usd)],
     ['Return', pct(data.return_pct)],
     ['SOL over window', pct(data.sol_return_pct)],
-    ['Pools held', data.pools_selected + ' / ' + data.pools_in_universe],
+    ['Closed positions', data.pools_selected + ' / ' + data.pools_in_universe + ' pools'],
     ['No trades at exit (held)', String(data.no_trades_at_exit_held)],
-    ['Died in universe', String(data.dead_pools_in_universe)],
+    ['Observed stops in cohort', data.settings.live ? 'Not observable' : String(data.dead_pools_in_universe)],
   ];
   for (const [label, value] of cards) {
     const div = document.createElement('div');
@@ -99,7 +102,10 @@ function renderPositions(data) {
   }
   for (const p of data.positions) {
     const tr = document.createElement('tr');
-    cell(tr, 'th', p.pool);
+    const name = cell(tr, 'th', p.pool);
+    const address = document.createElement('small');
+    address.textContent = p.address;
+    name.append(address);
     cell(tr, 'td', money(p.amount_usd), 'Allocated');
     cell(tr, 'td', price(p.entry), 'Entry');
     cell(tr, 'td', price(p.exit), 'Exit');
@@ -107,7 +113,7 @@ function renderPositions(data) {
     signed(pnl, p.pnl_usd);
     const ret = cell(tr, 'td', pct(p.return_pct), 'Return');
     signed(ret, p.return_pct);
-    cell(tr, 'td', statusText(p.status), 'Status');
+    cell(tr, 'td', statusText(p.status) + ' · ' + p.exit_reason + ' · ' + day(p.exit_ts), 'Status');
     posBody.append(tr);
   }
 }
@@ -128,7 +134,10 @@ function renderUniverse() {
   const frag = document.createDocumentFragment();
   for (const pool of rows) {
     const tr = document.createElement('tr');
-    cell(tr, 'th', pool.pool);
+    const name = cell(tr, 'th', pool.pool);
+    const address = document.createElement('small');
+    address.textContent = pool.address;
+    name.append(address);
     cell(tr, 'td', compact(pool.volume_usd), 'Entry-day volume');
     cell(tr, 'td', price(pool.entry), 'Entry');
     cell(tr, 'td', price(pool.exit), 'Exit');
@@ -148,47 +157,88 @@ function svgEl(tag, attrs) {
 
 function renderChart(points, budget) {
   chartBody.replaceChildren();
-  if (!points || points.length < 2) {
-    chartCaption.textContent = 'Not enough daily marks to draw a curve.';
-    return;
-  }
-  const W = 720, H = 220, L = 68, R = 18, T = 16, B = 30;
+  if (!points || points.length < 2) return;
+  const W = Math.max(280, Math.floor(chart.parentElement.clientWidth));
+  const H = 250, L = 62, R = 18, T = 24, B = 40;
+  chart.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
   const values = points.map(p => p.equity_usd).concat([budget]);
   const min = Math.min(...values);
   const max = Math.max(...values);
-  const span = max - min || 1;
-  const x = i => L + (i / (points.length - 1)) * (W - L - R);
-  const y = v => T + (max - v) / span * (H - T - B);
-
-  chartBody.append(svgEl('line', {
-    x1: L, y1: y(budget), x2: W - R, y2: y(budget), class: 'budget-line',
-  }));
-  chartBody.append(svgEl('polyline', {
-    points: points.map((p, i) => x(i) + ',' + y(p.equity_usd)).join(' '),
-    class: 'equity-line',
-  }));
-  points.forEach((p, i) => {
-    chartBody.append(svgEl('circle', {
-      cx: x(i), cy: y(p.equity_usd), r: 3, class: 'chart-dot',
-    }));
-  });
-
+  const padding = Math.max((max - min) * 0.12, budget * 0.002, 0.01);
+  const low = Math.max(0, min - padding), high = max + padding;
+  const x = i => L + i / (points.length - 1) * (W - L - R);
+  const y = v => T + (high - v) / (high - low) * (H - T - B);
   const text = (tx, ty, label, anchor) => {
     const el = svgEl('text', { x: tx, y: ty, class: 'chart-label', 'text-anchor': anchor });
     el.textContent = label;
     return el;
   };
-  chartBody.append(text(L - 8, y(max) + 4, money(max), 'end'));
-  chartBody.append(text(L - 8, y(min) + 4, money(min), 'end'));
-  chartBody.append(text(x(0), H - 8, day(points[0].ts), 'start'));
-  chartBody.append(text(x(points.length - 1), H - 8, day(points[points.length - 1].ts), 'end'));
-  chartBody.append(text(x(points.length - 1), y(points[points.length - 1].equity_usd) - 9,
-    money(points[points.length - 1].equity_usd), 'end'));
-  chartCaption.textContent = 'Budget ' + money(budget)
-    + '; daily close marks; the final point includes exit slippage and fees.';
+  for (let i = 0; i < 4; i++) {
+    const value = low + (high - low) * i / 3;
+    chartBody.append(svgEl('line', {x1: L, y1: y(value), x2: W - R, y2: y(value), class: 'grid-line'}));
+    chartBody.append(text(L - 8, y(value) + 4, value >= 10000 ? compact(value) : money(value), 'end'));
+  }
+  chartBody.append(svgEl('line', { x1: L, y1: y(budget), x2: W - R, y2: y(budget), class: 'budget-line' }));
+  chartBody.append(svgEl('polyline', {
+    points: points.map((p, i) => x(i) + ',' + y(p.equity_usd)).join(' '), class: 'equity-line',
+  }));
+  const crosshair = svgEl('line', {y1: T, y2: H - B, class: 'crosshair', visibility: 'hidden'});
+  const show = i => {
+    crosshair.setAttribute('x1', x(i));
+    crosshair.setAttribute('x2', x(i));
+    crosshair.setAttribute('visibility', 'visible');
+    document.getElementById('chart-readout').textContent = day(points[i].ts) + ' · ' + money(points[i].equity_usd);
+  };
+  points.forEach((p, i) => {
+    chartBody.append(svgEl('circle', {cx: x(i), cy: y(p.equity_usd), r: 4, class: 'chart-dot'}));
+  });
+  chartBody.append(crosshair);
+  const overlay = svgEl('rect', {x: L, y: T, width: W - L - R, height: H - T - B, fill: 'transparent'});
+  overlay.addEventListener('pointermove', event => {
+    const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(chart.getScreenCTM().inverse());
+    const index = Math.round((point.x - L) / (W - L - R) * (points.length - 1));
+    show(Math.max(0, Math.min(points.length - 1, index)));
+  });
+  chartBody.append(overlay);
+  chartBody.append(text(L, H - 12, day(points[0].ts), 'start'));
+  chartBody.append(text(W - R, H - 12, day(points.at(-1).ts), 'end'));
+  const last = points.at(-1);
+  chartBody.append(text(W - R, Math.max(T + 12, y(last.equity_usd) - 12), money(last.equity_usd), 'end'));
+  chartCaption.textContent = 'Daily USD equity. Dashed line is the initial ' + money(budget)
+    + ' budget. Quiet holding days carry the last traded close. Unavailable deadline exits have zero recovery. Realized exits include costs.';
+  const tbody = document.getElementById('curve-body');
+  tbody.replaceChildren();
+  for (const p of points) {
+    const row = document.createElement('tr');
+    cell(row, 'th', day(p.ts));
+    cell(row, 'td', money(p.equity_usd));
+    tbody.append(row);
+  }
 }
 
 function render(data) {
+  currentRun = data;
+  document.getElementById('paper-results').hidden = true;
+  document.getElementById('historical-results').hidden = false;
+  document.getElementById('chart-readout').textContent = 'Hover over a daily mark or use the table below.';
+  summary.hidden = false;
+  document.getElementById('pin-run').disabled = false;
+  document.getElementById('comparison').textContent = comparisonRun
+    ? 'Previous ' + comparisonRun.rank + ' run ' + pct(comparisonRun.return_pct)
+      + ' (' + comparisonRun.entry_utc + '). Current ' + data.rank + ' run '
+      + pct(data.return_pct) + ' (' + data.entry_utc + '). Difference '
+      + (data.return_pct - comparisonRun.return_pct).toFixed(2) + ' percentage points.' : '';
+  document.getElementById('validation-notice').textContent = data.validation_notice || 'Live sample has no saved sequential validation.';
+  const rounds = document.getElementById('rounds-body');
+  rounds.replaceChildren();
+  for (const round of data.walk_forward || []) {
+    const row = document.createElement('tr');
+    cell(row, 'th', round.entry_utc);
+    cell(row, 'td', round.exit_utc);
+    cell(row, 'td', round.positions);
+    cell(row, 'td', pct(round.return_pct));
+    rounds.append(row);
+  }
   renderMetrics(data);
   resultMeta.textContent = data.mode + '. ' + data.data_source + '. Entry '
     + data.entry_utc + '; exit ' + data.exit_utc + '. ' + data.universe_rule;
@@ -197,38 +247,86 @@ function render(data) {
   renderPositions(data);
   universe = data.universe;
   uniFilter.value = '';
-  renderUniverse();
   universeDetails.open = false;
+  uniBody.replaceChildren();
+  uniCount.textContent = String(universe.length);
   summary.hidden = false;
 }
 
-function updateHint() {
-  const live = modeSelect.value === 'live';
-  holdInput.max = live ? '30' : '4';
-  if (!live && Number(holdInput.value) > 4) holdInput.value = '4';
-  if (live) {
-    modeHint.textContent = 'Live mode uses a present-day listing, so it is '
-      + 'survivor-only; the exit is the last complete UTC day. Hold 1-30.';
-  } else if (cohortSelect.value === 'new') {
-    modeHint.textContent = 'Only pools launched on 2026-10-22. Four qualify; one '
-      + 'never traded again and is kept at its last close. Hold 1-4.';
-  } else {
-    modeHint.textContent = 'Saved cohort: entry is the close of 2026-10-22 '
-      + '(2026-10-23 00:00 UTC); exit is the close hold days later. Hold 1-4.';
+function renderPaper(data) {
+  currentRun = data;
+  summary.hidden = false;
+  document.getElementById('paper-results').hidden = false;
+  document.getElementById('historical-results').hidden = true;
+  document.getElementById('pin-run').disabled = true;
+  document.getElementById('comparison').textContent = '';
+  metrics.replaceChildren();
+  resultMeta.textContent = data.source + '. ' + data.notice;
+  document.getElementById('paper-summary').textContent = 'As of ' + day(data.last_ts)
+    + ' UTC · equity ' + money(data.equity_usd) + ' · cash ' + money(data.cash_usd)
+    + ' · open positions ' + data.positions.length + ' · total fills ' + data.fills.length;
+  const fills = document.getElementById('fills-body');
+  fills.replaceChildren();
+  for (const fill of data.fills.slice().reverse()) {
+    const row = document.createElement('tr');
+    cell(row, 'th', day(fill.ts));
+    cell(row, 'td', fill.side);
+    const address = cell(row, 'td', fill.address);
+    address.className = 'fill-address';
+    cell(row, 'td', price(fill.price));
+    cell(row, 'td', money(fill.cash_delta_usd));
+    cell(row, 'td', fill.reason);
+    fills.append(row);
   }
+}
+
+function updateHint() {
+  const paper = modeSelect.value === 'paper';
+  const live = modeSelect.value !== 'demo';
+  button.textContent = paper ? 'Tick paper ledger' : 'Run backtest';
+  cohortSelect.disabled = paper;
+  if (paper) cohortSelect.value = 'all';
+  const offset = document.getElementById('start-day');
+  offset.disabled = live;
+  holdInput.max = live ? '30' : String(28 - Number(offset.value));
+  if (Number(holdInput.value) > Number(holdInput.max)) holdInput.value = holdInput.max;
+  modeHint.textContent = paper
+    ? 'Tick the persistent local paper ledger using newly completed UTC daily candles. Same-day retries add no fills. Keep settings identical when resuming. The CLI supports continuous polling.'
+    : live
+    ? 'Current sample, first 10 pages per quote token. Requires a local API key. Survivors only. Last complete UTC day exit.'
+    : 'Saved sample, 200 pages per quote token. Offset 0 enters 2026-10-23 UTC. Up to 28 forward days. Quiet-day marks carry forward. Unavailable deadline exits receive zero recovery. Active-day filter uses preceding daily volume. Historical holder and transaction counts are unavailable.';
 }
 
 modeSelect.addEventListener('change', updateHint);
 cohortSelect.addEventListener('change', updateHint);
 uniFilter.addEventListener('input', renderUniverse);
+universeDetails.addEventListener('toggle', () => { if (universeDetails.open) renderUniverse(); });
+document.getElementById('start-day').addEventListener('input', updateHint);
+document.getElementById('export-run').addEventListener('click', () => {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(currentRun, null, 2)], {type: 'application/json'}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = currentRun.fills ? 'paper-ledger.json' : 'backtest.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+document.getElementById('pin-run').addEventListener('click', () => {
+  comparisonRun = currentRun;
+  document.getElementById('comparison').textContent = 'Kept ' + currentRun.rank + ' run, ' + pct(currentRun.return_pct) + '. Run another configuration to compare.';
+});
+new ResizeObserver(() => {
+  if (currentRun && currentRun.equity_curve && !summary.hidden) renderChart(currentRun.equity_curve, currentRun.budget_usd);
+}).observe(chart.parentElement);
+updateHint();
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const payload = Object.fromEntries(new FormData(form).entries());
+  const paper = payload.mode === 'paper';
   payload.live = payload.mode === 'live';
   delete payload.mode;
-  for (const key of ['budget', 'min_volume', 'hold_days', 'top']) {
-    payload[key] = Number(payload[key]);
+  for (const key of ['budget', 'min_volume', 'hold_days', 'top', 'start_day', 'fee_pct', 'min_active_days', 'stop_loss_pct', 'take_profit_pct', 'trailing_stop_pct', 'rebalance_days']) {
+    if (key in payload) payload[key] = Number(payload[key]);
   }
 
   summary.hidden = true;
@@ -242,13 +340,13 @@ form.addEventListener('submit', async (event) => {
   button.disabled = true;
   const started = Date.now();
   const tick = () => {
-    statusEl.textContent = 'Running backtest... ' + Math.round((Date.now() - started) / 1000) + 's';
+    statusEl.textContent = (paper ? 'Ticking paper ledger... ' : 'Running backtest... ') + Math.round((Date.now() - started) / 1000) + 's';
   };
   tick();
   const timer = setInterval(tick, 1000);
 
   try {
-    const response = await fetch('/api/backtest', {
+    const response = await fetch(paper ? '/api/paper' : '/api/backtest', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -261,7 +359,8 @@ form.addEventListener('submit', async (event) => {
       throw new Error('The server returned invalid JSON.');
     }
     if (!response.ok) throw new Error(data.error || 'Request failed (' + response.status + ').');
-    render(data);
+    if (paper) renderPaper(data);
+    else render(data);
     statusEl.textContent = 'Done in ' + ((Date.now() - started) / 1000).toFixed(1)
       + 's. Source: ' + data.mode + '.';
   } catch (error) {

@@ -1,16 +1,7 @@
-"""Build fixtures/cohort_t0.json from the CoinGecko onchain API.
+"""Build a labelled historical listing sample, or enumerate to exhaustion.
 
-Usage:
-    python tools/build_cohort.py [--cache DIR] [--pages 50]
-
-Construction, in order:
-  1. Census every pool listed for the fixed quote assets SOL, USDC, USDT
-     (up to --pages listing pages per token).  This is today's registry, not
-     today's trending list; the residual listing bias is stated in the README.
-  2. Keep every pool that actually traded in the 2026-10-22 daily candle.
-  3. Pull each pool's own daily OHLCV.  Entry is the 2026-10-22 close, exit the
-     2026-10-26 close.  Pools that never trade after the exit are kept and
-     marked dead; their last observed close is their exit mark.
+Default --pages 0 reads until empty pages. --pages N explicitly caps coverage.
+Failed pages and pool histories abort the build. Output is replaced atomically.
 """
 from __future__ import annotations
 
@@ -24,57 +15,47 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from cgdata import Client, CoinGeckoError, DAY, QUOTE_TOKENS  # noqa: E402
+from cgdata import Client, CoinGeckoError, DAY, listed_pools  # noqa: E402
 
 SNAPSHOT_DAY = "2026-10-22"
-HOLD_DAYS = 4
+HOLD_DAYS = 28
 ENTRY_TS = int(datetime(2026, 10, 22, tzinfo=timezone.utc).timestamp())  # candle start
 T0_TS = ENTRY_TS + DAY                                                   # close of 10-22
-EXIT_CANDLE_TS = T0_TS + (HOLD_DAYS - 1) * DAY                           # candle 10-26
-EXIT_TS = T0_TS + HOLD_DAYS * DAY                                        # close of 10-26
+EXIT_CANDLE_TS = T0_TS + (HOLD_DAYS - 1) * DAY
+EXIT_TS = T0_TS + HOLD_DAYS * DAY
+OBSERVED_UNTIL = int(datetime(2026, 12, 5, tzinfo=timezone.utc).timestamp())
 UNIVERSE_RULE = (
-    "Every pool listed for SOL, USDC or USDT (50 listing pages per token) that "
-    "traded in the 2026-10-22 daily candle. Inclusion uses only that day's "
-    "volume; selection ranks those pools, and pools that never trade again stay "
-    "in the universe at their last close."
+    "Historical traders found in the captured SOL/USDC/USDT listing sample. "
+    "Coverage is recorded below; delisted pools are unavailable. Missing exit-day "
+    "trades have zero recovery. Death labels use trades observed through 2026-12-05 00:00 UTC."
 )
 
 
-def fetch_census(client: Client, pages: int, workers: int = 6) -> dict:
-    jobs = [(token, page) for token in QUOTE_TOKENS.values() for page in range(1, pages + 1)]
-
-    def fetch(job):
-        token, page = job
-        try:
-            return client.token_pools(token, page)
-        except CoinGeckoError:
-            return []
-
-    seen = {}
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        for i, batch in enumerate(ex.map(fetch, jobs), 1):
-            for pool in batch:
-                a = pool.address
-                seen[a] = {"name": pool.name, "address": a,
-                           "created_at": pool.created_at, "dex": pool.dex}
-            if i % 30 == 0:
-                print(f"  census {i}/{len(jobs)} pages, {len(seen)} pools", flush=True)
-    return seen
+def pool_metadata(pool):
+    return {"name": pool.name, "address": pool.address,
+            "created_at": pool.created_at, "dex": pool.dex,
+            "base_token": pool.base_token, "quote_token": pool.quote_token}
 
 
 def fetch_history(client: Client, addresses: list[str], cache_path: Path,
-                  workers: int = 4) -> dict:
+                  workers: int = 6) -> dict:
     cache = {}
     if cache_path.exists():
         with cache_path.open(encoding="utf-8") as f:
             cache = json.load(f)
+    def save():
+        pending = cache_path.with_suffix(".pending.json")
+        with pending.open("w", encoding="utf-8") as f:
+            json.dump(cache, f, separators=(",", ":"), allow_nan=False)
+        pending.replace(cache_path)
+
     todo = [a for a in addresses if a not in cache]
     print(f"  history: {len(cache)} cached, {len(todo)} to fetch", flush=True)
 
     def fetch(addr):
         for attempt in range(3):
             try:
-                candles = client.ohlcv(addr, limit=90)
+                candles = client.ohlcv(addr, limit=120, before_timestamp=OBSERVED_UNTIL)
                 return addr, [[c.ts, c.open, c.high, c.low, c.close, c.volume]
                               for c in candles]
             except CoinGeckoError:
@@ -87,11 +68,12 @@ def fetch_history(client: Client, addresses: list[str], cache_path: Path,
             if rows is not None:
                 cache[addr] = rows
             if i % 200 == 0:
-                with cache_path.open("w", encoding="utf-8") as f:
-                    json.dump(cache, f)
+                save()
                 print(f"  history {i}/{len(todo)} ({time.time()-started:.0f}s)", flush=True)
-    with cache_path.open("w", encoding="utf-8") as f:
-        json.dump(cache, f)
+    save()
+    missing = [a for a in addresses if a not in cache]
+    if missing:
+        raise CoinGeckoError(f"History failed for {len(missing)} pools; fixture was not replaced")
     return cache
 
 
@@ -99,7 +81,7 @@ def build(census: dict, history: dict, sol_points: list, captured_at: str,
           trending: list[str]) -> dict:
     pools = {}
     for address, meta in census.items():
-        rows = history.get(address) or []
+        rows = [r for r in history.get(address, []) if r[0] + DAY <= OBSERVED_UNTIL]
         candles = {r[0]: r for r in rows}
         entry = candles.get(ENTRY_TS)
         if not entry or entry[5] <= 0:
@@ -115,13 +97,15 @@ def build(census: dict, history: dict, sol_points: list, captured_at: str,
             "address": address,
             "created_at": meta.get("created_at", ""),
             "dex": meta.get("dex", ""),
+            "base_token": meta.get("base_token", ""),
+            "quote_token": meta.get("quote_token", ""),
             "entry_price": entry[4],
             "entry_volume_usd": entry[5],
             "momentum": (entry[4] / prev[4] - 1) if prev and prev[4] > 0 else None,
             "last_trade_ts": last_trade,
             "dead_at_exit": dead,
             "candles": [rows[i] for i in range(len(rows))
-                        if ENTRY_TS <= rows[i][0] <= EXIT_CANDLE_TS],
+                        if ENTRY_TS - 7 * DAY <= rows[i][0] <= EXIT_CANDLE_TS],
         }
     universe = list(pools.values())
     overlap = sum(1 for p in universe if p["address"] in set(trending))
@@ -149,35 +133,48 @@ def build(census: dict, history: dict, sol_points: list, captured_at: str,
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--cache", default="")
-    ap.add_argument("--pages", type=int, default=50)
+    ap.add_argument("--pages", type=int, default=0, help="0 exhausts listing; N labels a capped sample")
     ap.add_argument("--out", default=str(ROOT / "fixtures" / "cohort_t0.json"))
     a = ap.parse_args()
+    if a.pages < 0:
+        ap.error("--pages must be nonnegative")
     cache_dir = Path(a.cache) if a.cache else ROOT / "tmp" / "build"
     cache_dir.mkdir(parents=True, exist_ok=True)
     captured_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     client = Client()
     print("census...")
-    census = fetch_census(client, a.pages)
+    client.ping()
+    listed, coverage = listed_pools(client, a.pages)
+    census = {p.address: pool_metadata(p) for p in listed}
     print("trending snapshot...")
     trending = [p.address for p in client.trending_pools()]
     candidates = [addr for addr, m in census.items()
                   if (m.get("created_at") or "")[:10] <= "2026-10-23"]
     print(f"history for {len(candidates)} candidates...")
-    history = fetch_history(client, candidates, cache_dir / "ohlcv_full.json")
+    history = fetch_history(client, candidates, cache_dir / "ohlcv_until_2026-12-05.json")
     print("SOL market chart...")
-    chart = client.market_chart(90)
+    chart = client.get("/coins/solana/market_chart/range",
+                       {"vs_currency": "usd", "from": T0_TS - DAY, "to": EXIT_TS + DAY})["prices"]
     sol_points = []
     for d in range(HOLD_DAYS + 1):
         ts = T0_TS + d * DAY
-        prior = [c for c in chart if c.ts <= ts]
+        prior = [p for ms, p in chart if ms // 1000 <= ts]
         if not prior:
             raise SystemExit("SOL market chart does not cover the cohort window")
-        sol_points.append([ts, prior[-1].close])
+        sol_points.append([ts, prior[-1]])
     data = build(census, history, sol_points, captured_at, trending)
+    data["observed_until_ts"] = OBSERVED_UNTIL
+    data["listing_coverage"] = coverage
+    data["listing_complete"] = all(v["exhausted"] for v in coverage.values())
+    data["enumerated_pools"] = len(census)
+    data["historical_candidates"] = len(candidates)
+    data["universe_rule"] += (f" Read {a.pages} pages per quote token." if a.pages else " Listing exhausted.")
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("w", encoding="utf-8") as f:
-        json.dump(data, f, separators=(",", ":"))
+    pending = out.with_suffix(".pending.json")
+    with pending.open("w", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"), allow_nan=False)
+    pending.replace(out)
     with (out.parent / "trending_at_build.json").open("w", encoding="utf-8") as f:
         json.dump({"captured_at": captured_at, "addresses": sorted(trending)}, f)
     print(f"wrote {out} ({out.stat().st_size/1e6:.2f} MB)")
