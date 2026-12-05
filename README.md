@@ -6,7 +6,7 @@ A daily-candle strategy workbench and paper ledger for a **survivor-selected his
 
 ## Hackathon submission (Long Tail, Trading & Financial Markets track)
 
-- **Live demo (no API key):** <https://wray-lee.github.io/degensurvivorship/demo/> — the real UI on GitHub Pages, replaying three saved runs from the committed cohort and one recorded live paper tick. Any other setting needs the local server below.
+- **Live demo (no API key):** <https://blog.wray7.top/degensurvivorship/demo/> — the real UI on GitHub Pages, replaying three saved runs from the committed cohort and one recorded live paper tick. Any other setting needs the local server below.
 - **Demo video (1:38):** [docs/demo.mp4](docs/demo.mp4) — problem, backtest UI, exits and rebalancing, a paper tick, and the limits.
 - **Built during the hackathon:** the whole repository was created on 2026-12-05 in the 1–15 Dec build window; nothing predates 1 Dec.
 
