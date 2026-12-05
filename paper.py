@@ -12,6 +12,8 @@ from backtester import buy_cost, exit_plan, select_pools, sell_value
 from cgdata import (DAY, Client, CoinGeckoError, Pool, complete_candles,
                     latest_complete_midnight, live_candidates)
 
+DATA_GRACE_HOURS = 6
+
 
 def _read(path: Path) -> dict | None:
     if not path.exists():
@@ -118,9 +120,13 @@ def tick(path: Path, body: dict, client=None, now: float | None = None, checkpoi
             rows = candles[p["pool"]["address"]]
             c, price, ts, reason = exit_plan(rows, p["entry_ts"], min(asof, p["deadline"]), p["entry_price"], cfg)
             if reason == "deadline" and c is None:
-                kept.append(p)
-                delayed.append({"address": p["pool"]["address"], "candle_ts": ts - DAY})
-                continue
+                if asof >= ts + DATA_GRACE_HOURS * 3600:
+                    reason = "no candle after grace"
+                    price = 0.0
+                else:
+                    kept.append(p)
+                    delayed.append({"address": p["pool"]["address"], "candle_ts": ts - DAY})
+                    continue
             if reason == "deadline" and asof < p["deadline"]:
                 kept.append(p)
                 continue
@@ -138,7 +144,7 @@ def tick(path: Path, body: dict, client=None, now: float | None = None, checkpoi
         state["positions"] = kept
         interval = min(cfg.hold_days, cfg.rebalance_days or cfg.hold_days) * DAY
         # Old holdings are fetched for exits, not promoted back into the current listing sample.
-        if not kept and asof >= state["last_entry_ts"] + interval:
+        if state["cash_usd"] > 0 and asof >= state["last_entry_ts"] + interval:
             _, selected = select_pools(candidates, candles, asof, cfg)
             sleeve = state["cash_usd"] / len(selected) if selected else 0
             for pool in selected:
@@ -172,8 +178,9 @@ def tick(path: Path, body: dict, client=None, now: float | None = None, checkpoi
                      source="CoinGecko onchain current sample, first page per quote token",
                      notice=("Daily candle fill proxies observed on this tick. Exit gross is capped at "
                              f"{cfg.max_position_fraction:.2%} of exit-day turnover; the unsellable remainder "
-                             "receives zero recovery. An absent deadline candle leaves the holding open until "
-                             "a retry observes it; an explicit zero-volume candle settles at zero. "
+                             "receives zero recovery. An absent deadline candle leaves the holding open for "
+                             f"{DATA_GRACE_HOURS} hours after its close, then settles at zero; an explicit "
+                             "zero-volume candle settles at zero. "
                              "Restart skips missed entries and evaluates held exits. No profit claim."))
         if checkpoint:
             checkpoint("saving paper ledger")

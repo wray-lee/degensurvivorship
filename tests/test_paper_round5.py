@@ -4,7 +4,7 @@ import json
 import pytest
 
 from cgdata import DAY, Candle, Pool
-from paper import tick
+from paper import DATA_GRACE_HOURS, tick
 from server import config_from_body
 
 T0 = 180000 * DAY
@@ -70,6 +70,45 @@ def test_exit_gross_is_turnover_capped_and_remainder_has_zero_recovery(tmp_path)
     assert state["equity_usd"] == state["cash_usd"]
     assert "unsellable remainder" in state["notice"]
     assert "zero recovery" in state["notice"]
+
+
+def test_dead_pool_writes_off_after_grace_and_entries_resume(tmp_path, monkeypatch):
+    path = tmp_path / "ledger.json"
+    client = FakeClient({"a": [candle(T0 - DAY)], "b": [candle(T0 - DAY)]},
+                        candidates=[pool("a"), pool("b")])
+    body = {"hold_days": 1, "top": 2, "min_volume": 0}
+    first = tick(path, body, client, T0)
+    deadline = first["positions"][0]["deadline"]
+    client.candidates = []
+    client.rows["a"].append(candle(T0, 110))
+    monkeypatch.setattr("paper.time.time", lambda: deadline + 1)
+
+    delayed = tick(path, body, client, deadline + (DATA_GRACE_HOURS - 1) * 3600)
+    assert delayed["data_delayed"] is True
+    assert len(delayed["positions"]) == 1
+    assert [fill["side"] for fill in delayed["fills"]] == ["buy", "buy", "sell"]
+    calls = len(client.calls)
+    retried = tick(path, body, client, deadline + 1)
+    assert retried["fills"] == delayed["fills"]
+    assert retried["positions"][0]["pool"] == delayed["positions"][0]["pool"]
+    assert retried["data_delayed"] is True
+    assert len(client.calls) > calls
+
+    client.candidates = [pool("c"), pool("d")]
+    client.rows.update(c=[candle(deadline, 100)], d=[candle(deadline, 100)])
+    settled = tick(path, body, client, deadline + DAY)
+    writeoff = next(f for f in settled["fills"] if f["reason"] == "no candle after grace")
+    assert writeoff["address"] == "b"
+    assert writeoff["ts"] == deadline
+    assert writeoff["price"] == writeoff["notional_usd"] == 0
+    assert writeoff["cash_delta_usd"] == 0
+    assert writeoff["unsold_usd"] == 0
+    assert writeoff["pnl_usd"] == pytest.approx(-first["positions"][1]["entry_cost_usd"])
+    assert settled["data_delayed"] is False
+    assert [p["pool"]["address"] for p in settled["positions"]] == ["c", "d"]
+    assert [f["side"] for f in settled["fills"][-2:]] == ["buy", "buy"]
+    assert settled["cash_usd"] == pytest.approx(0, abs=1e-9)
+    assert not any(p["pool"]["address"] == "b" for p in settled["positions"])
 
 
 def test_absent_deadline_candle_defers_and_same_day_retry_settles(tmp_path):
@@ -167,18 +206,19 @@ def test_legacy_ledger_without_delay_flag_keeps_same_day_retry(tmp_path):
     assert tick(path, {"hold_days": 1}, now=T0 + 60) == state
 
 
-def test_absent_candle_stays_unresolved_across_days(tmp_path):
+def test_absent_candle_settles_after_grace_on_later_tick(tmp_path):
     path = tmp_path / "ledger.json"
     client = FakeClient({"old": [candle(T0 - DAY)]})
     first, body = seeded(path, client)
-    pending = tick(path, body, client, T0 + 3 * DAY)
+    pending = tick(path, body, client, T0 + DAY + 60)
     assert pending["data_delayed"] and len(pending["fills"]) == 1
     assert pending["positions"][0]["entry_cost_usd"] == first["positions"][0]["entry_cost_usd"]
-    client.candidates = []
-    client.rows["old"].append(candle(T0, 110))
     settled = tick(path, body, client, T0 + 3 * DAY + 60)
+    assert settled["fills"][-1]["reason"] == "no candle after grace"
     assert settled["fills"][-1]["ts"] == T0 + DAY
-    assert settled["fills"][-1]["pnl_usd"] > 0
+    assert settled["fills"][-1]["pnl_usd"] < 0
+    assert not settled["positions"]
+    assert settled["delayed_candles"] == [{"address": "old", "candle_ts": T0 + 2 * DAY}]
 
 
 def test_missing_entry_only_refetches_until_observed(tmp_path):

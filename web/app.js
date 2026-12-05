@@ -353,7 +353,7 @@ function updateHint() {
   holdInput.max = live ? '30' : String(28 - Number(offset.value));
   if (Number(holdInput.value) > Number(holdInput.max)) holdInput.value = holdInput.max;
   modeHint.textContent = paper
-    ? 'Tick the persistent local paper ledger using newly completed UTC daily candles. A settled tick is idempotent. A missing candle is retried without writing off the holding. Keep settings identical when resuming. The CLI supports continuous polling.'
+    ? 'Tick the persistent local paper ledger using newly completed UTC daily candles. A settled tick is idempotent. A missing candle is retried for 6 hours after its close, then written off at zero. Keep settings identical when resuming. The CLI supports continuous polling.'
     : live
     ? 'Current sample, first 10 pages per quote token. Requires a local API key. Survivors only. Last complete UTC day exit.'
     : 'December listings select this October/November replay. Rank and fill use the same close. Offset 0 enters 2026-10-23 UTC. Up to 28 forward days. Quiet-day marks carry forward. Unavailable deadline exits receive zero recovery. Active-day filter uses preceding daily volume. Historical holder and transaction counts are unavailable.';

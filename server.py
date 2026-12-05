@@ -1,6 +1,7 @@
 """Static UI + JSON API for the backtester. No framework dependencies."""
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import threading
@@ -392,7 +393,13 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 def main():
-    ThreadingHTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
+    ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import json
 import math
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -431,6 +432,20 @@ def test_progress_and_cancel_over_http(api_url, monkeypatch):
     assert error.value.code == 499
     assert "Canceled" in json.load(error.value)["error"]
     assert job.result is None
+
+
+def test_server_honors_host_and_port(monkeypatch):
+    import server
+    seen = []
+    class FakeServer:
+        def __init__(self, address, handler):
+            seen.append((address, handler))
+        def serve_forever(self):
+            pass
+    monkeypatch.setattr(server, "ThreadingHTTPServer", FakeServer)
+    monkeypatch.setattr(sys, "argv", ["server.py", "--host", "0.0.0.0", "--port", "9123"])
+    server.main()
+    assert seen == [(("0.0.0.0", 9123), server.Handler)]
 
 
 def test_run_backtest_direct_validation():
