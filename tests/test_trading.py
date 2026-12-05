@@ -115,7 +115,7 @@ class FakeClient:
     def token_pools(self, token, page):
         return [pool()]
 
-    def ohlcv(self, address, limit):
+    def ohlcv(self, address, limit, *, fresh):
         self.calls += 1
         return self.rows
 
@@ -169,7 +169,7 @@ def test_paper_atomic_write_failure_does_not_duplicate_fills(tmp_path, monkeypat
     path = tmp_path / "ledger.json"
     client = FakeClient([candle(T0 - DAY)])
     saved = tick(path, {}, client, T0)
-    client.rows.append(candle(T0, 120))
+    client.rows.append(candle(T0 + 3 * DAY, 120, volume=1e8))
     original = Path.replace
     def fail(self, target):
         raise OSError("disk error")

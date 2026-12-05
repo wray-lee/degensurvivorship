@@ -11,6 +11,8 @@ const uniFilter = document.getElementById('universe-filter');
 const universeDetails = document.getElementById('universe-details');
 const chartBody = document.getElementById('chart-body');
 const chartCaption = document.getElementById('chart-caption');
+const cancelButton = document.getElementById('cancel-run');
+const progressBar = document.getElementById('run-progress');
 const modeSelect = document.getElementById('mode');
 const cohortSelect = document.getElementById('cohort');
 const holdInput = document.getElementById('hold-days');
@@ -20,6 +22,7 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const ATTR_LABELS = {
   sol_market_usd: 'SOL quote benchmark allocation',
   pool_price_usd: 'Remaining USD price change',
+  unsold_usd: 'Turnover cap: unrecovered value',
   slippage_usd: 'Slippage',
   fees_usd: 'Fees',
   total_usd: 'Total',
@@ -40,8 +43,23 @@ const compact = n => {
 const pct = n => (Number(n) > 0 ? '+' : '') + Number(n).toFixed(2) + '%';
 const price = n => (Number(n) === 0 ? '0' : Number(n).toPrecision(6));
 const day = ts => new Date(ts * 1000).toISOString().slice(0, 10);
+const utc = ts => new Date(ts * 1000).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+let activeJob = null;
 const statusText = s => s === 'died' ? 'stopped trading · zero recovery'
   : s === 'no trades at exit' ? 'no trades · zero recovery' : 'traded';
+const SETTING_LABELS = {
+  live: 'mode', rank: 'rank', cohort: 'cohort', top: 'assets', budget: 'budget USD',
+  min_volume: 'min volume USD', hold_days: 'hold days', start_day: 'start offset',
+  fee_pct: 'fee % per side', min_active_days: 'min active days', rebalance_days: 'rebalance days',
+  stop_loss_pct: 'stop loss %', take_profit_pct: 'take profit %', trailing_stop_pct: 'trailing stop %',
+};
+const settingsSummary = data => Object.entries(data.settings)
+  .map(([key, value]) => (SETTING_LABELS[key] || key) + '=' + (value === null ? 'n/a' : value)).join(', ');
+const comparisonText = (previous, current) => 'Kept run: ' + settingsSummary(previous)
+  + '; entry ' + previous.entry_utc + '; return ' + pct(previous.return_pct)
+  + '. Current: ' + settingsSummary(current) + '; entry ' + current.entry_utc
+  + '; return ' + pct(current.return_pct) + '. Difference '
+  + (current.return_pct - previous.return_pct).toFixed(2) + ' percentage points.';
 
 function cell(row, tag, text, label) {
   const el = document.createElement(tag);
@@ -62,7 +80,10 @@ function renderMetrics(data) {
     ['Final equity', money(data.final_equity_usd)],
     ['Return', pct(data.return_pct)],
     ['SOL over window', pct(data.sol_return_pct)],
-    ['Closed positions', data.pools_selected + ' / ' + data.pools_in_universe + ' pools'],
+    ['Closed positions', data.positions.length],
+    ['Distinct assets traded', new Set(data.positions.map(p => p.base_token || p.pool.split('/')[0].trim())).size],
+    ['Entry-day pool universe', data.pools_in_universe],
+    ['Distinct pool addresses', new Set(data.positions.map(p => p.address)).size],
     ['No trades at exit (held)', String(data.no_trades_at_exit_held)],
     ['Observed stops in cohort', data.settings.live ? 'Not observable' : String(data.dead_pools_in_universe)],
   ];
@@ -223,12 +244,8 @@ function render(data) {
   document.getElementById('chart-readout').textContent = 'Hover over a daily mark or use the table below.';
   summary.hidden = false;
   document.getElementById('pin-run').disabled = false;
-  document.getElementById('comparison').textContent = comparisonRun
-    ? 'Previous ' + comparisonRun.rank + ' run ' + pct(comparisonRun.return_pct)
-      + ' (' + comparisonRun.entry_utc + '). Current ' + data.rank + ' run '
-      + pct(data.return_pct) + ' (' + data.entry_utc + '). Difference '
-      + (data.return_pct - comparisonRun.return_pct).toFixed(2) + ' percentage points.' : '';
-  document.getElementById('validation-notice').textContent = data.validation_notice || 'Live sample has no saved sequential validation.';
+  document.getElementById('comparison').textContent = comparisonRun ? comparisonText(comparisonRun, data) : '';
+  document.getElementById('validation-notice').textContent = data.validation_notice || 'Live sample has no archived windows.';
   const rounds = document.getElementById('rounds-body');
   rounds.replaceChildren();
   for (const round of data.walk_forward || []) {
@@ -241,7 +258,9 @@ function render(data) {
   }
   renderMetrics(data);
   resultMeta.textContent = data.mode + '. ' + data.data_source + '. Entry '
-    + data.entry_utc + '; exit ' + data.exit_utc + '. ' + data.universe_rule;
+    + data.entry_utc + '; exit ' + data.exit_utc + '. ' + data.universe_rule
+    + (data.replay_notice ? ' ' + data.replay_notice : '')
+    + (data.selection_notice ? ' ' + data.selection_notice : '');
   renderChart(data.equity_curve, data.budget_usd);
   renderAttribution(data);
   renderPositions(data);
@@ -261,21 +280,64 @@ function renderPaper(data) {
   document.getElementById('pin-run').disabled = true;
   document.getElementById('comparison').textContent = '';
   metrics.replaceChildren();
-  resultMeta.textContent = data.source + '. ' + data.notice;
-  document.getElementById('paper-summary').textContent = 'As of ' + day(data.last_ts)
-    + ' UTC · equity ' + money(data.equity_usd) + ' · cash ' + money(data.cash_usd)
-    + ' · open positions ' + data.positions.length + ' · total fills ' + data.fills.length;
+  resultMeta.textContent = data.source + '. ' + data.notice
+    + (data.data_delayed ? ' Awaiting ' + data.delayed_candles.length + ' missing candle(s); tick again.' : '');
+  const realized = data.fills.filter(fill => fill.side === 'sell')
+    .reduce((sum, fill) => sum + (fill.pnl_usd || 0), 0);
+  document.getElementById('paper-summary').textContent = 'As of ' + utc(data.last_ts)
+    + ' · equity ' + money(data.equity_usd) + ' · cash ' + money(data.cash_usd)
+    + ' · open positions ' + data.positions.length + ' · realized sell PnL ' + money(realized)
+    + ' · total fills ' + data.fills.length;
+  const holdings = document.getElementById('holdings-body');
+  holdings.replaceChildren();
+  if (!data.positions.length) {
+    const row = document.createElement('tr');
+    cell(row, 'td', 'No open holdings.').colSpan = 8;
+    holdings.append(row);
+  }
+  for (const position of data.positions) {
+    const row = document.createElement('tr');
+    const address = cell(row, 'th', position.pool.name);
+    const mint = document.createElement('small');
+    mint.textContent = position.pool.address;
+    address.append(mint);
+    address.className = 'fill-address';
+    cell(row, 'td', utc(position.entry_ts), 'Entry');
+    cell(row, 'td', price(position.entry_price), 'Entry price');
+    cell(row, 'td', position.mark_price_usd == null ? 'Not recorded' : price(position.mark_price_usd), 'Mark price');
+    cell(row, 'td', position.mark_ts == null ? 'Not recorded' : utc(position.mark_ts), 'Mark candle');
+    cell(row, 'td', position.mark_observed_at == null ? 'Not recorded' : utc(position.mark_observed_at), 'Observed at');
+    if (position.mark_price_usd == null) {
+      cell(row, 'td', 'Not recorded', 'Mark value');
+      cell(row, 'td', 'Not recorded', 'Open PnL');
+    } else {
+      const value = position.amount_usd * position.mark_price_usd / position.entry_price;
+      cell(row, 'td', money(value), 'Mark value');
+      const pnl = cell(row, 'td', money(value - position.entry_cost_usd), 'Open PnL');
+      signed(pnl, value - position.entry_cost_usd);
+    }
+    holdings.append(row);
+  }
   const fills = document.getElementById('fills-body');
   fills.replaceChildren();
+  if (!data.fills.length) {
+    const row = document.createElement('tr');
+    cell(row, 'td', 'No fills recorded yet.').colSpan = 9;
+    fills.append(row);
+  }
   for (const fill of data.fills.slice().reverse()) {
     const row = document.createElement('tr');
-    cell(row, 'th', day(fill.ts));
-    cell(row, 'td', fill.side);
-    const address = cell(row, 'td', fill.address);
+    cell(row, 'th', utc(fill.ts), 'Fill time');
+    cell(row, 'td', utc(fill.observed_at), 'Observed at');
+    cell(row, 'td', fill.side, 'Side');
+    const address = cell(row, 'td', fill.address, 'Pool address');
     address.className = 'fill-address';
-    cell(row, 'td', price(fill.price));
-    cell(row, 'td', money(fill.cash_delta_usd));
-    cell(row, 'td', fill.reason);
+    cell(row, 'td', price(fill.price), 'Price');
+    cell(row, 'td', money(fill.cash_delta_usd), 'Cash change');
+    const pnl = cell(row, 'td', fill.side === 'sell' ? money(fill.pnl_usd) : 'n/a', 'Realized PnL');
+    if (fill.side === 'sell') signed(pnl, fill.pnl_usd);
+    cell(row, 'td', fill.reason, 'Reason');
+    cell(row, 'td', fill.unsold_usd == null ? 'n/a' : money(fill.unsold_usd), 'Unsold zero recovery');
     fills.append(row);
   }
 }
@@ -291,10 +353,10 @@ function updateHint() {
   holdInput.max = live ? '30' : String(28 - Number(offset.value));
   if (Number(holdInput.value) > Number(holdInput.max)) holdInput.value = holdInput.max;
   modeHint.textContent = paper
-    ? 'Tick the persistent local paper ledger using newly completed UTC daily candles. Same-day retries add no fills. Keep settings identical when resuming. The CLI supports continuous polling.'
+    ? 'Tick the persistent local paper ledger using newly completed UTC daily candles. A settled tick is idempotent. A missing candle is retried without writing off the holding. Keep settings identical when resuming. The CLI supports continuous polling.'
     : live
     ? 'Current sample, first 10 pages per quote token. Requires a local API key. Survivors only. Last complete UTC day exit.'
-    : 'Saved sample, 200 pages per quote token. Offset 0 enters 2026-10-23 UTC. Up to 28 forward days. Quiet-day marks carry forward. Unavailable deadline exits receive zero recovery. Active-day filter uses preceding daily volume. Historical holder and transaction counts are unavailable.';
+    : 'December listings select this October/November replay. Rank and fill use the same close. Offset 0 enters 2026-10-23 UTC. Up to 28 forward days. Quiet-day marks carry forward. Unavailable deadline exits receive zero recovery. Active-day filter uses preceding daily volume. Historical holder and transaction counts are unavailable.';
 }
 
 modeSelect.addEventListener('change', updateHint);
@@ -312,18 +374,61 @@ document.getElementById('export-run').addEventListener('click', () => {
 });
 document.getElementById('pin-run').addEventListener('click', () => {
   comparisonRun = currentRun;
-  document.getElementById('comparison').textContent = 'Kept ' + currentRun.rank + ' run, ' + pct(currentRun.return_pct) + '. Run another configuration to compare.';
+  document.getElementById('comparison').textContent = comparisonText(currentRun, currentRun).replace('Current: ' + settingsSummary(currentRun), 'Change settings and run again.');
 });
 new ResizeObserver(() => {
   if (currentRun && currentRun.equity_curve && !summary.hidden) renderChart(currentRun.equity_curve, currentRun.budget_usd);
 }).observe(chart.parentElement);
 updateHint();
 
+cancelButton.addEventListener('click', async () => {
+  const job = activeJob;
+  if (!job) return;
+  cancelButton.disabled = true;
+  try {
+    const response = await fetch(job.status_url + '/cancel', {method: 'POST', headers: {'Content-Type': 'application/json'}});
+    if (!response.ok) throw new Error('Cancellation request failed (' + response.status + ').');
+    if (activeJob === job) statusEl.textContent = 'Cancel requested; in-flight requests may finish.';
+  } catch (error) {
+    if (activeJob === job) {
+      statusEl.textContent = error.message;
+      cancelButton.disabled = false;
+    }
+  }
+});
+
+async function runRequest(payload, paper) {
+  const response = await fetch('/api/runs', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({...payload, async: paper ? 'paper' : 'backtest'}),
+  });
+  const job = await response.json();
+  if (!response.ok) throw new Error(job.error || 'Request failed (' + response.status + ').');
+  activeJob = job;
+  cancelButton.disabled = false;
+  while (true) {
+    const status = await fetch(job.status_url, {cache: 'no-store'});
+    const data = await status.json();
+    if (status.status !== 202) {
+      activeJob = null;
+      if (!status.ok) throw new Error(data.error || 'Request failed (' + status.status + ').');
+      return data;
+    }
+    const message = (paper ? 'Paper tick: ' : 'Backtest: ') + data.stage
+      + (data.detail ? ' (' + data.detail + ')' : '')
+      + (data.cancel_requested ? ' · cancel requested' : '');
+    if (statusEl.textContent !== message) statusEl.textContent = message;
+    await new Promise(resolve => setTimeout(resolve, 500));
+  }
+}
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (activeJob) return;
   const payload = Object.fromEntries(new FormData(form).entries());
-  const paper = payload.mode === 'paper';
   payload.live = payload.mode === 'live';
+  const paper = payload.mode === 'paper';
   delete payload.mode;
   for (const key of ['budget', 'min_volume', 'hold_days', 'top', 'start_day', 'fee_pct', 'min_active_days', 'stop_loss_pct', 'take_profit_pct', 'trailing_stop_pct', 'rebalance_days']) {
     if (key in payload) payload[key] = Number(payload[key]);
@@ -337,28 +442,16 @@ form.addEventListener('submit', async (event) => {
   chartBody.replaceChildren();
   universe = [];
   statusEl.classList.remove('error');
+  statusEl.textContent = 'Starting run...';
   button.disabled = true;
+  cancelButton.hidden = false;
+  cancelButton.disabled = true;
+  progressBar.hidden = false;
+  progressBar.removeAttribute('value');
   const started = Date.now();
-  const tick = () => {
-    statusEl.textContent = (paper ? 'Ticking paper ledger... ' : 'Running backtest... ') + Math.round((Date.now() - started) / 1000) + 's';
-  };
-  tick();
-  const timer = setInterval(tick, 1000);
 
   try {
-    const response = await fetch(paper ? '/api/paper' : '/api/backtest', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    const text = await response.text();
-    let data;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      throw new Error('The server returned invalid JSON.');
-    }
-    if (!response.ok) throw new Error(data.error || 'Request failed (' + response.status + ').');
+    const data = await runRequest(payload, paper);
     if (paper) renderPaper(data);
     else render(data);
     statusEl.textContent = 'Done in ' + ((Date.now() - started) / 1000).toFixed(1)
@@ -366,9 +459,11 @@ form.addEventListener('submit', async (event) => {
   } catch (error) {
     summary.hidden = true;
     statusEl.classList.add('error');
-    statusEl.textContent = 'Could not run: ' + error.message;
+    statusEl.textContent = (error.message.startsWith('Canceled') ? '' : 'Could not run: ') + error.message;
   } finally {
-    clearInterval(timer);
+    activeJob = null;
     button.disabled = false;
+    cancelButton.hidden = true;
+    progressBar.hidden = true;
   }
 });

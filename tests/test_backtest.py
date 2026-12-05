@@ -254,11 +254,11 @@ def test_slippage_grows_with_order_size_and_is_zero_without_liquidity():
     assert slippage_usd(10, 0) == 0
 
 
-def test_no_pools_matching_the_filters_raises():
+def test_no_pools_matching_the_filters_stays_in_cash():
     t0, hold = cohort_t0()
-    with pytest.raises(ValueError, match="No pools matched"):
-        run(load_fixture_pools(), fixture_market(), fixture_candles(),
-            BacktestConfig(hold_days=hold, min_volume_usd=1e15))
+    result = run(load_fixture_pools(), fixture_market(), fixture_candles(),
+                 BacktestConfig(hold_days=hold, min_volume_usd=1e15))
+    assert not result.positions and result.equity_usd == result.budget_usd
 
 
 # ---------------------------------------------------------------------------
@@ -352,10 +352,16 @@ def test_http_rejects_bad_input_with_a_clear_error(api_url, label, payload):
     assert "internal error" not in body["error"]
 
 
-def test_http_zero_match_is_reported_as_failure(api_url):
+def test_http_zero_match_is_reported_as_cash(api_url):
     code, raw = http_post(api_url, {"min_volume": 1e12})
-    assert code == 400
-    assert "No pools matched" in json.loads(raw)["error"]
+    assert code == 200
+    out = json.loads(raw)
+    assert out["positions"] == []
+    assert out["final_equity_usd"] == out["budget_usd"] == 100
+    assert out["return_pct"] == 0
+    assert all(point["equity_usd"] == 100 for point in out["equity_curve"])
+    assert "Cash-only" in out["selection_notice"]
+    assert all(round_["return_pct"] == 0 and round_["positions"] == 0 for round_ in out["walk_forward"])
 
 
 def test_http_valid_demo_run_is_strict_json_and_complete(api_url):
@@ -386,6 +392,45 @@ def test_http_new_pool_cohort_shows_a_dead_holding(api_url):
     out = json.loads(raw)
     assert out["dead_pools_held"] >= 1
     assert any(p["status"] == "died" for p in out["positions"])
+
+
+def test_progress_and_cancel_over_http(api_url, monkeypatch):
+    import server
+
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_run(body, progress):
+        assert body["live"] is True
+        progress("fetching pool candles", "2 pools")
+        entered.set()
+        assert release.wait(5)
+        progress("simulating entries and exits")
+        pytest.fail("Canceled run continued")
+
+    monkeypatch.setattr(server, "run_backtest", blocked_run)
+    base = api_url.removesuffix("/api/backtest")
+    code, raw = http_post(base + "/api/runs", {"async": "backtest", "live": True})
+    assert code == 202
+    status_url = base + json.loads(raw)["status_url"]
+    job = server.JOBS[json.loads(raw)["id"]]
+    try:
+        assert entered.wait(5)
+        with urllib.request.urlopen(status_url) as response:
+            assert response.status == 202
+            state = json.load(response)
+            assert state["stage"] == "fetching pool candles" and state["detail"] == "2 pools"
+        assert http_post(status_url + "/cancel", {})[0] == 202
+    finally:
+        release.set()
+    for _ in range(100):
+        if job.finished is not None:
+            break
+        threading.Event().wait(.01)
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(status_url)
+    assert error.value.code == 499
+    assert "Canceled" in json.load(error.value)["error"]
+    assert job.result is None
 
 
 def test_run_backtest_direct_validation():
@@ -553,8 +598,13 @@ def test_exit_impact_uses_exit_volume():
     t0 = utc(2026, 3, 10)
     pool = mk_pool("p", "AAA / USDC", 1, 1e8)
     rows = {"p": [mk_candle(t0 - DAY, 1, 1e8), mk_candle(t0, 1, 1)]}
-    result = run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1, fee_rate=0))
-    assert result.positions[0].slippage_usd >= result.positions[0].amount_usd * .5
+    result = run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(budget_usd=1e6, hold_days=1, fee_rate=.003))
+    pos = result.positions[0]
+    assert pos.amount_usd > 900_000
+    assert pos.unsold_usd == pytest.approx(pos.amount_usd - .02)
+    assert pos.proceeds_usd == pytest.approx(.02 - slippage_usd(.02, 1) - .02 * .003)
+    assert result.equity_usd == pytest.approx(1e6 - pos.entry_cost_usd + pos.proceeds_usd)
+    assert result.attribution['unsold_usd'] == -pos.unsold_usd
 
 
 def test_listing_enumerates_past_50_and_propagates_errors():
@@ -582,7 +632,7 @@ def test_malformed_ohlcv_payload_is_a_readable_failure(monkeypatch):
 
 def test_http_upstream_errors_are_actionable_and_hide_raw_payload(api_url, monkeypatch):
     from cgdata import CoinGeckoError
-    def broken(body):
+    def broken(body, progress):
         raise CoinGeckoError("GET https://example.test/private failed HTTP 429")
     monkeypatch.setattr("server.live_run", broken)
     status, raw = http_post(api_url, {"live": True})
@@ -595,8 +645,7 @@ def test_active_day_guard_and_fee_validation():
     t0 = utc(2026, 3, 10)
     pool = mk_pool("p", "AAA / SOL", 1, 1000)
     rows = {"p": [mk_candle(t0 - DAY, 1), mk_candle(t0, 1)]}
-    with pytest.raises(ValueError, match="No pools matched"):
-        run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1, min_active_days=3))
+    assert not run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1, min_active_days=3)).positions
     for payload in ({"fee_pct": 6}, {"fee_pct": "nan"}, {"min_active_days": 8}, {"start_day": 28}):
         with pytest.raises(ValueError):
             run_backtest(payload)
@@ -632,8 +681,7 @@ def test_stale_entry_day_is_not_an_investable_pool():
     t0 = utc(2026, 3, 10)
     pool = mk_pool("p", "AAA / SOL", 1, 1000)
     rows = {"p": [mk_candle(t0 - 2 * DAY, 1), mk_candle(t0, 10)]}
-    with pytest.raises(ValueError, match="No pools matched"):
-        run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1))
+    assert not run([pool], mk_market(t0, [1, 1]), rows, BacktestConfig(hold_days=1)).positions
 
 
 def test_live_quiet_exit_is_not_called_dead_without_followup():

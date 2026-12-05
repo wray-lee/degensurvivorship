@@ -107,6 +107,7 @@ class Client:
         self.header = "x-cg-pro-api-key" if self.pro else "x-cg-demo-api-key"
         self.timeout = timeout
         self.retries = retries
+        self.check_cancel = None
         self._pace = threading.Lock()
         self._next_request = 0.0
 
@@ -134,6 +135,8 @@ class Client:
             try:
                 with self._pace:
                     time.sleep(max(0.0, self._next_request - time.monotonic()))
+                    if self.check_cancel:
+                        self.check_cancel()
                     self._next_request = time.monotonic() + (0.16 if self.pro else 2.1)
                 req = urllib.request.Request(url, headers=headers)
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
@@ -183,12 +186,12 @@ class Client:
         return parse_pool(self.get(f"/onchain/networks/{NETWORK}/pools/{address}")["data"])
 
     def ohlcv(self, address: str, limit: int = 500, timeframe: str = "day",
-              before_timestamp: int | None = None) -> list[Candle]:
+              before_timestamp: int | None = None, *, fresh: bool = False) -> list[Candle]:
         key = (address, limit, timeframe, before_timestamp)
         now = time.time()
         with _OHLCV_LOCK:
             hit = _OHLCV_CACHE.get(key)
-            if hit and hit[0] > now:
+            if not fresh and hit and hit[0] > now:
                 return list(hit[1])
         path = f"/onchain/networks/{NETWORK}/pools/{address}/ohlcv/{timeframe}"
         params = {"aggregate": 1, "limit": limit, "currency": "usd",

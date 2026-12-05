@@ -1,7 +1,7 @@
 """Daily per-pool paper backtest with simultaneous, cash-funded entries.
 
-Missing exit-day trading receives zero recovery. This is a conservative
-liquidation assumption, not proof that an asset has zero economic value.
+Missing exit-day trading and value above the exit turnover cap receive zero
+recovery. These are liquidation assumptions, not claims about asset value.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from cgdata import Candle, Pool, QUOTE_TOKENS, candle_ending_at
 class BacktestConfig:
     budget_usd: float = 100.0
     min_volume_usd: float = 100.0
-    max_position_fraction: float = 0.02   # of entry-day traded volume
+    max_position_fraction: float = 0.02   # of each side’s traded volume
     fee_rate: float = 0.003               # taker fee per side
     hold_days: int = 4
     top_n: int = 5
@@ -44,6 +44,7 @@ class Position:
     entry_ts: int = 0
     exit_ts: int = 0
     exit_reason: str = "deadline"
+    unsold_usd: float = 0.0
 
 
 @dataclass
@@ -69,9 +70,7 @@ class Result:
 
 
 def slippage_usd(order_usd: float, liquidity_usd: float) -> float:
-    """Volume-based impact proxy: half the order's share of the entry day's
-    traded volume, capped at 50% of the order.  No reserve history exists on
-    this API, so the entry-day volume is the only causal liquidity number."""
+    """Half the order’s share of turnover on its own fill candle, capped at 50%."""
     if order_usd <= 0 or liquidity_usd <= 0:
         return 0.0
     return order_usd * min(0.5, 0.5 * order_usd / liquidity_usd)
@@ -106,6 +105,14 @@ def buy_cost(available: float, liquidity: float, cfg: BacktestConfig) -> tuple[f
     if cost > available:
         raise AssertionError("order cost exceeded available cash")
     return order, slip, fee, cost
+
+
+def sell_value(value: float, candle: Candle | None, cfg: BacktestConfig):
+    """Liquidate only up to the turnover cap; write the remaining marked value off."""
+    turnover = candle.volume if candle else 0.0
+    gross = min(value, turnover * cfg.max_position_fraction)
+    slip, fee = slippage_usd(gross, turnover), gross * cfg.fee_rate
+    return gross, slip, fee, value - gross
 
 
 def select_pools(pools: list[Pool], candles_by_pool: dict[str, list[Candle]],
@@ -203,19 +210,14 @@ def _rebalanced(pools, market, candles, cfg):
     positions, curve = [], []
     traders, _ = select_pools(pools, candles, market[0].ts, cfg)
     universe = universe_rows(traders, candles, market[-1].ts)
-    attribution = {k: 0.0 for k in ("sol_market_usd", "pool_price_usd", "slippage_usd", "fees_usd", "total_usd")}
+    attribution = {k: 0.0 for k in ("sol_market_usd", "pool_price_usd", "unsold_usd", "slippage_usd", "fees_usd", "total_usd")}
     for offset in range(0, cfg.hold_days, cfg.rebalance_days):
         window = market[offset:offset + cfg.rebalance_days + 1]
         if cash <= 1e-9:
             part = None
         else:
-            try:
-                part = run(pools, window, candles, replace(cfg, budget_usd=cash,
-                           hold_days=len(window) - 1, rebalance_days=0))
-            except ValueError as e:
-                if "No pools matched" not in str(e):
-                    raise
-                part = None
+            part = run(pools, window, candles, replace(cfg, budget_usd=cash,
+                       hold_days=len(window) - 1, rebalance_days=0))
         marks = [{"ts": c.ts, "equity_usd": cash} for c in window]
         if part:
             cash = part.equity_usd
@@ -270,13 +272,9 @@ def run(pools: list[Pool], market: list[Candle],
     if cfg.rebalance_days:
         return _rebalanced(pools, market, candles_by_pool, cfg)
     pools, selected = select_pools(pools, candles_by_pool, t0, cfg)
-    if not selected:
-        raise ValueError("No pools matched your filters: lower the minimum volume, "
-                         "or choose another cohort")
-
     cash = cfg.budget_usd
     positions: list[Position] = []
-    per_pool = cfg.budget_usd / len(selected)
+    per_pool = cash / len(selected) if selected else 0.0
     for pool in selected:
         candles = candles_by_pool.get(pool.address, [])
         entry_price = pool.price_usd
@@ -292,9 +290,7 @@ def run(pools: list[Pool], market: list[Candle],
             continue
         cash -= entry_cost
 
-        sell_order = order * (exit_price / entry_price)
-        exit_slip = slippage_usd(sell_order, exit_c.volume) if exit_c and exit_c.volume > 0 else 0.0
-        exit_fee = sell_order * cfg.fee_rate
+        sell_order, exit_slip, exit_fee, unsold = sell_value(order * (exit_price / entry_price), exit_c, cfg)
         proceeds = sell_order - exit_slip - exit_fee
 
         positions.append(Position(
@@ -306,6 +302,7 @@ def run(pools: list[Pool], market: list[Candle],
             proceeds_usd=proceeds,
             pnl_usd=proceeds - entry_cost,
             pool_return=exit_price / entry_price - 1,
+            unsold_usd=unsold,
             slippage_usd=entry_slip + exit_slip,
             fee_usd=entry_fee + exit_fee,
             no_trades_at_exit=no_trades_at_exit,
@@ -320,10 +317,11 @@ def run(pools: list[Pool], market: list[Candle],
                      if p.pool.quote_token == QUOTE_TOKENS["SOL"]
                      or (not p.pool.quote_token and p.pool.symbols()[1] == "SOL"))
     pool_price = gross_pool - sol_market
+    unsold = -sum(p.unsold_usd for p in positions)
     slippage = -sum(p.slippage_usd for p in positions)
     fees = -sum(p.fee_usd for p in positions)
     total = sum(p.pnl_usd for p in positions)
-    if abs((gross_pool + slippage + fees) - total) > 1e-6:
+    if abs((gross_pool + unsold + slippage + fees) - total) > 1e-6:
         raise AssertionError("attribution does not reconcile")
     if abs((sol_market + pool_price) - gross_pool) > 1e-6:
         raise AssertionError("market and pool attribution do not reconcile")
@@ -361,6 +359,7 @@ def run(pools: list[Pool], market: list[Candle],
         attribution={
             "sol_market_usd": sol_market,
             "pool_price_usd": pool_price,
+            "unsold_usd": unsold,
             "slippage_usd": slippage,
             "fees_usd": fees,
             "total_usd": total,
@@ -400,7 +399,9 @@ def report(result: Result) -> dict:
             "entry": _sig(p.entry_price),
             "exit": _sig(p.exit_price),
             "pnl_usd": round(p.pnl_usd, 3),
-            "return_pct": round(p.pool_return * 100, 3),
+            "return_pct": round((p.pool_return - p.unsold_usd / p.amount_usd) * 100, 3),
+            "unsold_usd": round(p.unsold_usd, 3),
+            "proceeds_usd": round(p.proceeds_usd, 3),
             "slippage_usd": round(p.slippage_usd, 3),
             "fee_usd": round(p.fee_usd, 3),
             "status": "died" if p.dead else ("no trades at exit" if p.no_trades_at_exit else "traded"),

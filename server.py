@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import time
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -73,6 +74,8 @@ def demo_run(body: dict) -> dict:
         "market": market,
         "hold": hold,
         "mode": "saved historical cohort",
+        "replay_notice": "Retrospective replay: December listings select these earlier pools; "
+                         "ranking and filling use the same close. This is not a point-in-time backtest.",
         "history": (pools, candles, all_market),
         "data_source": "Saved cohort: CoinGecko onchain snapshot, built " + meta["captured_at"][:10],
         "t0": t0,
@@ -80,22 +83,32 @@ def demo_run(body: dict) -> dict:
     }
 
 
-def live_run(body: dict) -> dict:
+def _noop(stage=None, detail=""):
+    pass
+
+
+def live_run(body: dict, progress=_noop) -> dict:
     hold = _integer(body, "hold_days", 4, 1, 30)
     now = time.time()
     exit_ts = latest_complete_midnight(now)
     t0 = exit_ts - hold * DAY
     client = Client()
+    client.check_cancel = progress
     if not client.api_key:
         raise CoinGeckoError("Live sample needs COINGECKO_API_KEY in a local .env. Saved cohort works offline.")
+    progress("checking CoinGecko API access")
     client.ping()
+    progress("fetching current pool listings")
     candidates = live_candidates(client)
     # Pools created after the entry day cannot have an eligible entry candle.
     entry_day = _day(t0 - DAY)
     candidates = [p for p in candidates if not p.created_at or p.created_at[:10] <= entry_day]
+    progress("fetching pool candles", str(len(candidates)) + " candidate pools")
     pools, candles = pools_with_candles(client, candidates, t0, exit_ts, now)
+    progress("fetching SOL market prices")
     pools, candles = _filter_cohort(pools, candles, body.get("cohort", "all"), _day(t0 - DAY))
     market = market_points(client, t0, exit_ts)
+    progress("preparing live result")
     return {
         "pools": pools,
         "candles": candles,
@@ -139,34 +152,33 @@ def config_from_body(body: dict, hold: int) -> BacktestConfig:
     )
 
 
-def run_backtest(body: dict) -> dict:
+def run_backtest(body: dict, progress=_noop) -> dict:
     if not isinstance(body, dict):
         raise ValueError("request body must be a JSON object")
     live = body.get("live", False)
     if not isinstance(live, bool):
         raise ValueError("live must be true or false")
     config_from_body(body, 1)  # Validate before making upstream requests.
-    data = live_run(body) if live else demo_run(body)
-    if not data["pools"]:
-        raise ValueError("No pools matched: the chosen cohort has no pool with "
-                         "trading in the entry day. Try 'All t0 traders'.")
-
+    progress("loading saved cohort" if not live else "connecting to CoinGecko")
+    data = live_run(body, progress) if live else demo_run(body)
     cfg = config_from_body(body, data["hold"])
     budget, min_volume, top = cfg.budget_usd, cfg.min_volume_usd, cfg.top_n
     rank, cohort = cfg.rank, body.get("cohort", "all")
     fee, active_days, rebalance = cfg.fee_rate, cfg.min_active_days, cfg.rebalance_days
     exits = {"stop_loss_pct": cfg.stop_loss, "take_profit_pct": cfg.take_profit,
              "trailing_stop_pct": cfg.trailing_stop}
-    out = report(run(data["pools"], data["market"], data["candles"], cfg=cfg))
-    if out["pools_selected"] == 0:
-        raise ValueError(f"No pools matched your filters (min volume {min_volume:,.0f} USD). "
-                         "Lower the minimum volume or choose another cohort.")
+    progress("simulating entries and exits")
+    result = run(data["pools"], data["market"], data["candles"], cfg=cfg)
+    out = report(result)
+    out["selection_notice"] = ("" if out["pools_selected"] else
+        "Cash-only result: no position opened. The full budget stayed in cash.")
     entry_ts = data["t0"]
     exit_ts = data["market"][-1].ts
     out.update({
         "mode": data["mode"],
         "data_source": data["data_source"],
         "universe_rule": data["universe_rule"],
+        "replay_notice": data.get("replay_notice", ""),
         "cohort": cohort,
         "rank": rank,
         "settings": {"live": live, "rank": rank, "cohort": cohort, "top": top,
@@ -181,22 +193,83 @@ def run_backtest(body: dict) -> dict:
         pools, candles, market = data["history"]
         rounds = []
         for offset in range(0, len(market) - cfg.hold_days, cfg.hold_days):
+            progress("running sequential replay")
             window = market[offset:offset + cfg.hold_days + 1]
-            try:
-                result = run(pools, window, candles, cfg)
-                rounds.append({"entry_utc": _iso(window[0].ts), "exit_utc": _iso(window[-1].ts),
-                               "return_pct": round((result.equity_usd / budget - 1) * 100, 3),
-                               "positions": len(result.positions)})
-            except ValueError as e:
-                if "No pools matched" not in str(e):
-                    raise
-                rounds.append({"entry_utc": _iso(window[0].ts), "exit_utc": _iso(window[-1].ts),
-                               "return_pct": 0.0, "positions": 0})
+            result = run(pools, window, candles, cfg)
+            rounds.append({"entry_utc": _iso(window[0].ts), "exit_utc": _iso(window[-1].ts),
+                           "return_pct": round((result.equity_usd / budget - 1) * 100, 3),
+                           "positions": len(result.positions)})
         out["walk_forward"] = rounds
         out["validation_notice"] = ("Non-overlapping rounds, identical settings and reset budget. "
-                                    "Later windows hold out prices for the original cohort. "
-                                    "Settings were designed after this period; this is descriptive validation.")
+                                    "The December listing selects these earlier windows. "
+                                    "Ranking and filling use the same close. This retrospective replay is not evidence of an executable return.")
     return out
+
+
+class RunCancelled(Exception):
+    """Cooperative cancellation between upstream requests and stages."""
+
+
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+JOBS_STARTED = 0
+
+
+class Job:
+    def __init__(self, kind, payload):
+        self.kind, self.payload = kind, payload
+        self.stage, self.detail = "queued", ""
+        self.cancel = threading.Event()
+        self.id = 0
+        self.started = time.monotonic()
+        self.result = None
+        self.error = None
+        self.code = 200
+        self.finished = None
+
+    def progress(self, stage=None, detail=""):
+        if self.cancel.is_set():
+            raise RunCancelled()
+        if stage is not None:
+            self.stage, self.detail = stage, detail
+
+    def snapshot(self):
+        return {"id": self.id, "kind": self.kind, "state": "running",
+                "cancel_requested": self.cancel.is_set(),
+                "stage": self.stage, "detail": self.detail,
+                "elapsed_s": round(time.monotonic() - self.started, 2)}
+
+    def run(self):
+        try:
+            self.progress("validating settings")
+            if self.kind == "backtest":
+                result = run_backtest(self.payload, self.progress)
+                self.progress()
+                self.result = result
+            else:
+                self.result = paper_tick(ROOT / "tmp" / "paper-ledger.json", self.payload, checkpoint=self.progress)
+        except RunCancelled:
+            self.code, self.error = 499, "Canceled; no new ledger state was saved."
+        except CoinGeckoError as e:
+            self.code, self.error = 503, ("CoinGecko data is unavailable. Check the key and quota, "
+                "retry later, or choose Saved cohort. "
+                + (str(e) if str(e).startswith("Live sample needs") else ""))
+        except ValueError as e:
+            self.code, self.error = 400, str(e)
+        except Exception as e:
+            self.code, self.error = 500, "internal error: " + type(e).__name__
+        self.finished = time.monotonic()
+
+
+def paper_tick(path, body, checkpoint=None):
+    from paper import tick
+    return tick(path, body, checkpoint=checkpoint)
+
+
+def _job_response(job):
+    if job.error is not None:
+        return job.code, {"error": job.error}
+    return job.code, job.result
 
 
 class Handler(SimpleHTTPRequestHandler):
@@ -204,21 +277,19 @@ class Handler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(ROOT / "web"), **kwargs)
 
     def do_POST(self):
+        if self.path.startswith("/api/runs/") and self.path.endswith("/cancel"):
+            self._cancel_job(self.path.split("/")[3])
+            return
+        if self.path == "/api/runs":
+            self._start_job()
+            return
         if self.path not in ("/api/backtest", "/api/paper"):
             self.send_error(404)
             return
         try:
-            if self.headers.get_content_type() != "application/json":
-                raise ValueError("Content-Type must be application/json")
-            length = int(self.headers.get("Content-Length", 0))
-            if length <= 0:
-                raise ValueError("request body is empty")
-            if length > 1_000_000:
-                raise ValueError("request body is too large")
-            body = json.loads(self.rfile.read(length))
+            body = self._read_json()
             if self.path == "/api/paper":
-                from paper import tick
-                self._json(200, tick(ROOT / "tmp" / "paper-ledger.json", body))
+                self._json(200, paper_tick(ROOT / "tmp" / "paper-ledger.json", body))
             else:
                 self._json(200, run_backtest(body))
         except CoinGeckoError as e:
@@ -229,6 +300,83 @@ class Handler(SimpleHTTPRequestHandler):
             self._json(400, {"error": str(e)})
         except Exception as e:
             self._json(500, {"error": "internal error: " + type(e).__name__})
+
+    def do_GET(self):
+        if self.path.startswith("/api/runs/"):
+            self._get_job(self.path.rsplit("/", 1)[-1])
+            return
+        super().do_GET()
+
+    def _read_json(self):
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("Content-Type must be application/json")
+        length = int(self.headers.get("Content-Length", 0))
+        if length <= 0:
+            raise ValueError("request body is empty")
+        if length > 1_000_000:
+            raise ValueError("request body is too large")
+        return json.loads(self.rfile.read(length))
+
+    def _start_job(self):
+        global JOBS_STARTED
+        try:
+            body = self._read_json()
+            if not isinstance(body, dict):
+                raise ValueError("request body must be a JSON object")
+            kind = body.pop("async", False)
+            if kind not in ("backtest", "paper"):
+                raise ValueError("async must be 'backtest' or 'paper'")
+            job = Job(kind, body)
+            with JOBS_LOCK:
+                if any(old.finished is None for old in JOBS.values()):
+                    self._json(409, {"error": "Another run is active. Wait for it to finish or cancel it."})
+                    return
+                JOBS_STARTED += 1
+                job.id = JOBS_STARTED
+                # Only the latest UI run is retained; each full result can contain thousands of rows.
+                JOBS.clear()
+                JOBS[job.id] = job
+            threading.Thread(target=job.run, daemon=True).start()
+            self._json(202, {"id": job.id, "status_url": "/api/runs/" + str(job.id)})
+        except ValueError as e:
+            self._json(400, {"error": str(e)})
+
+    def _get_job(self, job_id):
+        try:
+            job_id = int(job_id)
+        except ValueError:
+            self._json(400, {"error": "invalid run id"})
+            return
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if job is None:
+                self._json(404, {"error": "Run is no longer available. Start a new run."})
+                return
+            if job.error is not None:
+                code, payload = _job_response(job)
+            elif job.result is not None:
+                code, payload = _job_response(job)
+            else:
+                code, payload = 202, job.snapshot()
+        self._json(code, payload)
+
+    def _cancel_job(self, job_id):
+        try:
+            job_id = int(job_id)
+        except ValueError:
+            self._json(400, {"error": "invalid run id"})
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._json(400, {"error": "Content-Type must be application/json"})
+            return
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if job is None:
+                self._json(404, {"error": "Run is no longer available. Start a new run."})
+                return
+            job.cancel.set()
+        self._json(202, {"cancel_requested": True,
+                         "notice": "Cancellation stops after the current upstream request finishes."})
 
     def _json(self, code: int, payload: dict):
         try:
