@@ -476,7 +476,7 @@ def test_plain_demo_key_uses_public_base(monkeypatch):
 def test_cohort_builder_keeps_entry_day_traders_and_observed_deaths():
     import importlib.util
     ROOT = __import__("pathlib").Path(__file__).resolve().parents[1]
-    # Load the builder read-only and feed it synthetic candles: no network.''
+    # Load the builder read-only and feed it synthetic candles: no network.
     spec = importlib.util.spec_from_file_location("build_cohort", ROOT / "tools" / "build_cohort.py")
     build = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(build)
