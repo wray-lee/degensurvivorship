@@ -132,7 +132,7 @@ bundled; record the terminal and browser while running it.
 python -m pytest -q
 ```
 
-47 tests. The ones that guard the headline claims:
+48 tests. The ones that guard the headline claims:
 
 - the cohort is a census of the listing and most of it is **not** in today's
   trending list;

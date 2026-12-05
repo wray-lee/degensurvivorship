@@ -471,3 +471,29 @@ def test_plain_demo_key_uses_public_base(monkeypatch):
     monkeypatch.setattr("cgdata.urllib.request.urlopen", fake_urlopen)
     Client(api_key="DEMO-123").get("/ping")
     assert seen["url"].startswith("https://api.coingecko.com/api/v3")
+
+
+def test_cohort_builder_keeps_entry_day_traders_and_observed_deaths():
+    import importlib.util
+    ROOT = __import__("pathlib").Path(__file__).resolve().parents[1]
+    # Load the builder read-only and feed it synthetic candles: no network.''
+    spec = importlib.util.spec_from_file_location("build_cohort", ROOT / "tools" / "build_cohort.py")
+    build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build)
+    t0 = build.T0_TS
+    entry = build.ENTRY_TS
+    exit_c = build.EXIT_CANDLE_TS
+    alive = [[entry, 1, 1, 1, 2.0, 100], [exit_c, 1, 1, 1, 2.2, 50]]
+    dead = [[entry - 2 * DAY, 1, 1, 1, 5.0, 10], [entry, 1, 1, 1, 5.0, 20]]
+    quiet_dead_day = [[entry, 1, 1, 1, 3.0, 30], [exit_c, 1, 1, 1, 3.0, 0],
+                      [exit_c + DAY, 1, 1, 1, 3.1, 5]]
+    census = {a: {"name": n, "address": a, "created_at": "2024-01-01T00:00:00Z", "dex": "x"}
+              for a, n in [("a", "AAA / SOL"), ("d", "DDD / SOL"), ("q", "QQQ / SOL")]}
+    history = {"a": alive, "d": dead, "q": quiet_dead_day}
+    sol = [[t0 + i * DAY, 100.0] for i in range(5)]
+    out = build.build(census, history, sol, "2026-12-05T00:00:00Z", [])
+    assert set(out["pools"]) == {"a", "d", "q"}
+    assert out["pools"]["d"]["dead_at_exit"] is True
+    assert out["pools"]["q"]["dead_at_exit"] is False   # trades again after the quiet exit
+    assert out["pools"]["a"]["entry_price"] == 2.0
+    assert out["checks"]["pools"] == 3
