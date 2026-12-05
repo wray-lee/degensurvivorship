@@ -85,10 +85,32 @@ tbody th { text-align: left; }
 footer { margin-top: 2rem; padding-top: 1rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .875rem; }
 @media (max-width: 600px) {
   main { padding: 1rem; }
-  table, thead, tbody, tr, th, td { display: block; }
-  thead { display: none; }
-  tbody tr { display: grid; gap: .35rem; padding: .7rem; border-top: 1px solid var(--line); }
-  tbody th { white-space: normal; font-weight: 700; }
-  tbody td { border: 0; padding: 0; text-align: left; white-space: normal; }
-  tbody td::before { content: attr(data-label) ': '; color: var(--muted); }
+  search form { grid-template-columns: 1fr; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dashboard, .dashboard table, .dashboard thead, .dashboard tbody,
+  .dashboard tr, .dashboard th, .dashboard td { display: block; }
+  .dashboard thead { display: none; }
+  .dashboard caption { display: block; width: auto; }
+  .dashboard tbody tr { display: grid; gap: .35rem; padding: .7rem; border-top: 1px solid var(--line); }
+  .dashboard tbody th { white-space: normal; font-weight: 700; }
+  .dashboard tbody td { border: 0; padding: 0; text-align: left; white-space: normal; }
+  .dashboard tbody td::before { content: attr(data-label) ': '; color: var(--muted); }
 }
+
+#status.error { color: #b3261e; font-weight: 600; }
+.result-meta { color: var(--muted); font-size: .9rem; }
+.pos { color: var(--accent); }
+.neg { color: #b3261e; }
+@media (prefers-color-scheme: dark) { .neg { color: #ff9d94; } }
+.chart { margin: 1rem 0; }
+.chart svg { width: 100%; height: auto; display: block; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+.chart figcaption { color: var(--muted); font-size: .875rem; padding-top: .4rem; }
+.equity-line { fill: none; stroke: var(--accent); stroke-width: 2.5; stroke-linejoin: round; }
+.budget-line { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 5 5; }
+.chart-dot { fill: var(--accent); }
+.chart-label { fill: var(--muted); font: 12px system-ui, sans-serif; }
+details { margin-top: .5rem; border: 1px solid var(--line); border-radius: 8px; padding: .8rem; background: var(--surface); }
+details summary { cursor: pointer; font-weight: 700; }
+.universe-tools { display: grid; gap: .35rem; margin: .8rem 0; max-width: 30rem; }
+.universe-tools input { width: 100%; }
+details .table-wrapper { max-height: 32rem; overflow: auto; }

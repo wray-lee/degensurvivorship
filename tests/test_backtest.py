@@ -1,33 +1,251 @@
 import json
+import math
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http.server import ThreadingHTTPServer
 
 import pytest
 
 from backtester import BacktestConfig, report, run, slippage_usd
-from cgdata import (Candle, Client, Pool, cohort_market_window, cohort_t0,
-                    fixture_candles, live_window, load_fixture_pools,
-                    market_chart_fixture, parse_pools)
+from cgdata import (DAY, Candle, Client, Pool, cohort_meta, cohort_t0,
+                    complete_candles, fixture, fixture_candles, fixture_market,
+                    latest_complete_midnight, load_fixture_pools, parse_pools,
+                    pools_with_candles)
 from server import Handler, run_backtest
 
 
-def test_saved_cohort_is_historical_and_carries_own_candles():
-    pools, candles = load_fixture_pools(), fixture_candles()
+def utc(y, m, d, h=0):
+    return int(datetime(y, m, d, h, tzinfo=timezone.utc).timestamp())
+
+
+def mk_candle(ts, close, volume=1000.0):
+    return Candle(ts, close, close, close, close, volume)
+
+
+def mk_market(t0, prices):
+    return [mk_candle(t0 + i * DAY, p) for i, p in enumerate(prices)]
+
+
+def mk_pool(addr, name, price, volume, momentum=None, last=None):
+    return Pool(addr, name, "2026-01-01T00:00:00Z", price, volume, momentum, last, "test")
+
+
+# ---------------------------------------------------------------------------
+# The saved cohort: construction, timing, deaths
+# ---------------------------------------------------------------------------
+
+def test_cohort_is_a_census_not_todays_trending_list():
+    meta = cohort_meta()
+    trending = set(fixture("trending_at_build.json")["addresses"])
+    pools = load_fixture_pools()
+    overlap = sum(1 for p in pools if p.address in trending)
+    assert len(pools) > 500
+    assert len(trending) == 200
+    assert overlap / len(pools) < 0.5
+    assert meta["checks"]["not_in_trending"] > 1000
+
+
+def test_cohort_carries_observed_deaths_not_a_quiet_day():
+    c = fixture("cohort_t0.json")
     t0, hold = cohort_t0()
-    assert len(pools) >= 100
-    assert all(p.address in candles for p in pools)
-    assert hold >= 4
-    years = sorted(p.created_at[:4] for p in pools)
-    assert years[0] != years[-1]
+    exit_ts = t0 + hold * DAY
+    dead = [p for p in c["pools"].values() if p["dead_at_exit"]]
+    assert dead, "the saved cohort must retain pools that stopped trading"
+    for p in dead:
+        assert p["last_trade_ts"] < exit_ts
+        assert all(row[0] < exit_ts for row in p["candles"])
+    # The old ZEC example: zero volume on the exit day but trading resumed
+    # afterwards is a quiet day, not a death.
+    quiet = [p for p in c["pools"].values()
+             if p["last_trade_ts"] is not None and p["last_trade_ts"] >= exit_ts
+             and any(row[0] == exit_ts - DAY and row[5] == 0 for row in p["candles"])]
+    assert quiet
+    assert all(not p["dead_at_exit"] for p in quiet)
 
 
-def test_an_exit_death_is_observed_in_the_saved_window():
-    pools, candles = load_fixture_pools(), fixture_candles()
+def test_new_pool_cohort_holds_a_pool_that_died():
+    meta = cohort_meta()
     t0, hold = cohort_t0()
-    dead = [p for p in pools
-            if any(c.ts == t0 + hold * 86400 and c.volume <= 0 for c in candles[p.address])]
-    assert len(dead) >= 1
+    pools, candles = load_fixture_pools(), fixture_candles()
+    market = fixture_market()
+    new = [p for p in pools if (p.created_at or "")[:10] == meta["snapshot_day"]]
+    assert len(new) >= 3
+    result = run(new, market, {p.address: candles[p.address] for p in new},
+                 BacktestConfig(hold_days=hold, top_n=10))
+    assert result.dead_pools_held >= 1
+    assert any(p.dead and p.no_trades_at_exit for p in result.positions)
 
 
-def test_slippage_grows_with_order_size_and_is_zero_for_empty_pool():
+def test_fixture_entry_attributes_are_the_entry_candle():
+    c = fixture("cohort_t0.json")
+    entry_ts = int(datetime.fromisoformat(c["snapshot_day"] + "T00:00:00+00:00").timestamp())
+    assert entry_ts == c["t0_ts"] - DAY
+    for p in c["pools"].values():
+        entry = next((row for row in p["candles"] if row[0] == entry_ts), None)
+        assert entry is not None
+        assert p["entry_price"] == entry[4]
+        assert p["entry_volume_usd"] == entry[5]
+        assert entry[5] > 0
+
+
+def test_fixture_has_no_present_day_snapshot_attributes():
+    allowed = {"name", "address", "created_at", "dex", "entry_price",
+               "entry_volume_usd", "momentum", "last_trade_ts", "dead_at_exit",
+               "candles"}
+    for p in fixture("cohort_t0.json")["pools"].values():
+        assert set(p) == allowed
+
+
+def test_saved_market_window_is_calendar_days_and_close_to_close():
+    t0, hold = cohort_t0()
+    market = fixture_market()
+    assert market[0].ts == t0
+    assert market[-1].ts == t0 + hold * DAY
+    assert (market[-1].close / market[0].close - 1) == pytest.approx(-0.0269, abs=0.0005)
+
+
+def test_saved_sol_attribution_uses_the_fill_closes():
+    t0, hold = cohort_t0()
+    result = run(load_fixture_pools(), fixture_market(), fixture_candles(),
+                 BacktestConfig(hold_days=hold))
+    invested = sum(p.amount_usd for p in result.positions)
+    assert result.market_return == pytest.approx(-0.0269, abs=0.0005)
+    assert result.attribution["sol_market_usd"] == pytest.approx(
+        invested * result.market_return, abs=1e-9)
+    # The old window reported about -$5.31 on a $100 budget; close-to-close is -$2.68.
+    assert -3.0 < result.attribution["sol_market_usd"] < -2.0
+
+
+def test_universe_returns_vary_by_pool_and_use_own_candles():
+    t0, hold = cohort_t0()
+    result = run(load_fixture_pools(), fixture_market(), fixture_candles(),
+                 BacktestConfig(hold_days=hold))
+    returns = {round(u["return_pct"], 3) for u in result.universe}
+    assert len(returns) > 100
+    assert any(u["status"] == "died" for u in result.universe)
+    assert any(u["status"] == "no trades at exit" for u in result.universe)
+
+
+# ---------------------------------------------------------------------------
+# Fill timing: no 24h look-ahead
+# ---------------------------------------------------------------------------
+
+def test_entry_is_the_close_of_the_candle_ending_at_t0():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / SOL", 100, 1e6)
+    candles = {"p": [mk_candle(t0 - DAY, 100), mk_candle(t0, 500, 9000),
+                     mk_candle(t0 + DAY, 120)]}
+    result = run([pool], mk_market(t0, [100, 100, 100]), candles,
+                 BacktestConfig(budget_usd=100, hold_days=2, top_n=1,
+                                fee_rate=0, max_position_fraction=1))
+    pos = result.positions[0]
+    assert pos.entry_price == 100          # candle ending at t0, not the 500 print after it
+    assert pos.exit_price == 120
+    assert pos.pool_return == pytest.approx(0.2)
+
+
+def test_exit_is_the_close_of_the_candle_ending_at_t1():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / SOL", 100, 1e6)
+    candles = {"p": [mk_candle(t0 - DAY, 100), mk_candle(t0, 90),
+                     mk_candle(t0 + DAY, 10)]}
+    result = run([pool], mk_market(t0, [100, 100]), candles,
+                 BacktestConfig(budget_usd=100, hold_days=1, top_n=1,
+                                fee_rate=0, max_position_fraction=1))
+    pos = result.positions[0]
+    assert pos.exit_price == 90            # not the candle that starts at t1
+    assert pos.pool_return == pytest.approx(-0.1)
+
+
+def test_hold_days_are_calendar_days_not_candle_indexes():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / SOL", 100, 1e6)
+    candles = {"p": [mk_candle(t0 - DAY, 100), mk_candle(t0 + 3 * DAY, 90)]}
+    result = run([pool], mk_market(t0, [100, 100, 100, 100, 90]), candles,
+                 BacktestConfig(hold_days=4, top_n=1, fee_rate=0))
+    assert len(result.equity_curve) == 5
+    assert result.equity_curve[-1]["ts"] - result.equity_curve[0]["ts"] == 4 * DAY
+
+
+# ---------------------------------------------------------------------------
+# Attribution is computed directly, not plugged
+# ---------------------------------------------------------------------------
+
+def test_attribution_is_direct_pool_and_market_components():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / SOL", 100, 1e12)
+    candles = {"p": [mk_candle(t0 - DAY, 100), mk_candle(t0, 120)]}
+    result = run([pool], mk_market(t0, [100, 105]), candles,
+                 BacktestConfig(budget_usd=100, hold_days=1, top_n=1,
+                                fee_rate=0, max_position_fraction=1))
+    assert result.positions[0].amount_usd == pytest.approx(100)
+    assert result.attribution["sol_market_usd"] == pytest.approx(5.0)
+    assert result.attribution["pool_price_usd"] == pytest.approx(15.0)
+    assert result.attribution["total_usd"] == pytest.approx(20.0)
+
+
+def test_attribution_components_sum_to_total_on_fixture():
+    t0, hold = cohort_t0()
+    result = run(load_fixture_pools(), fixture_market(), fixture_candles(),
+                 BacktestConfig(hold_days=hold, top_n=8))
+    a = result.attribution
+    assert sum(v for k, v in a.items() if k != "total_usd") == pytest.approx(a["total_usd"], abs=1e-6)
+    assert a["sol_market_usd"] + a["pool_price_usd"] == pytest.approx(
+        sum(p.amount_usd * p.pool_return for p in result.positions), abs=1e-6)
+
+
+def test_cash_never_goes_negative_at_tiny_budget_and_high_fees():
+    t0, hold = cohort_t0()
+    result = run(load_fixture_pools(), fixture_market(), fixture_candles(),
+                 BacktestConfig(budget_usd=1, top_n=50, fee_rate=0.05,
+                                hold_days=hold, max_position_fraction=1))
+    assert result.cash_usd >= 0
+    assert all(p.amount_usd >= 0 for p in result.positions)
+    assert result.equity_curve[-1]["equity_usd"] == pytest.approx(result.equity_usd)
+
+
+# ---------------------------------------------------------------------------
+# Sizing, ranking, filters, slippage
+# ---------------------------------------------------------------------------
+
+def test_position_cap_uses_entry_day_volume_not_a_future_reserve():
+    t0 = utc(2026, 3, 10)
+    pool = mk_pool("p", "AAA / SOL", 100, 1000)
+    candles = {"p": [mk_candle(t0 - DAY, 100), mk_candle(t0, 100)]}
+    result = run([pool], mk_market(t0, [100, 100]), candles,
+                 BacktestConfig(budget_usd=10_000, hold_days=1, top_n=1,
+                                fee_rate=0, max_position_fraction=0.02))
+    assert 0 < result.positions[0].amount_usd <= 20.000001
+
+
+def test_stable_stable_pairs_are_skipped():
+    t0 = utc(2026, 3, 10)
+    stable = mk_pool("s", "PYUSD / USDC", 1, 1e6)
+    real = mk_pool("r", "SOL / USDC", 100, 1e6)
+    candles = {p: [mk_candle(t0 - DAY, 100), mk_candle(t0, 100)] for p in ("s", "r")}
+    result = run([stable, real], mk_market(t0, [100, 100]), candles,
+                 BacktestConfig(hold_days=1, top_n=5))
+    assert [p.pool.address for p in result.positions] == ["r"]
+
+
+def test_rank_selects_volume_momentum_or_reversal():
+    t0 = utc(2026, 3, 10)
+    a = mk_pool("a", "A / SOL", 100, 1000, momentum=0.5)
+    b = mk_pool("b", "B / SOL", 100, 2000, momentum=-0.5)
+    c = mk_pool("c", "C / SOL", 100, 3000, momentum=None)
+    candles = {p: [mk_candle(t0 - DAY, 100), mk_candle(t0, 100)] for p in ("a", "b", "c")}
+    market = mk_market(t0, [100, 100])
+    picks = {}
+    for rank in ("volume", "momentum", "reversal"):
+        result = run([a, b, c], market, candles,
+                     BacktestConfig(hold_days=1, top_n=1, rank=rank))
+        picks[rank] = result.positions[0].pool.address
+    assert picks == {"volume": "c", "momentum": "a", "reversal": "b"}
+
+
+def test_slippage_grows_with_order_size_and_is_zero_without_liquidity():
     small = slippage_usd(10, 10_000)
     large = slippage_usd(100, 10_000)
     assert small > 0
@@ -35,77 +253,156 @@ def test_slippage_grows_with_order_size_and_is_zero_for_empty_pool():
     assert slippage_usd(10, 0) == 0
 
 
-def test_slippage_rejects_order_at_or_above_reserve():
-    with pytest.raises(ValueError):
-        slippage_usd(100, 100)
-
-
-def test_pools_are_priced_by_their_own_candles():
-    pools, candles = load_fixture_pools(), fixture_candles()
+def test_no_pools_matching_the_filters_raises():
     t0, hold = cohort_t0()
-    market = cohort_market_window(market_chart_fixture(), hold, t0)
-    result = run(pools, market, candles, cfg=BacktestConfig(top_n=8, hold_days=hold))
-    exits = [p.exit_price / p.entry_price - 1 for p in result.positions]
-    assert len(set(round(x, 6) for x in exits)) > 1
-    assert result.attribution["sol_market_usd"] != result.attribution["total_usd"]
+    with pytest.raises(ValueError, match="No pools matched"):
+        run(load_fixture_pools(), fixture_market(), fixture_candles(),
+            BacktestConfig(hold_days=hold, min_volume_usd=1e15))
 
 
-def test_hold_days_are_calendar_days_not_candle_indexes():
-    market = market_chart_fixture()
-    t0, _ = cohort_t0()
-    one = cohort_market_window(market, 1, t0)
-    four = cohort_market_window(market, 4, t0)
-    assert one[-1].ts - one[0].ts == 86400
-    assert four[-1].ts - four[0].ts == 4 * 86400
+# ---------------------------------------------------------------------------
+# Live mode: last complete UTC day, reproducible inside a day
+# ---------------------------------------------------------------------------
+
+def test_live_exit_uses_the_last_complete_utc_day():
+    now = utc(2026, 12, 5, 1)
+    assert latest_complete_midnight(now) == utc(2026, 12, 5)
+    candles = [mk_candle(utc(2026, 12, 4), 100), mk_candle(utc(2026, 12, 5), 1394.63)]
+    assert [c.ts for c in complete_candles(candles, now)] == [utc(2026, 12, 4)]
+    assert complete_candles(candles, now + 20) == complete_candles(candles, now)
 
 
-def test_no_trade_candle_is_kept_without_invented_haircut():
-    alive = Pool("a", "Alive / SOL", "2026-01-01T00:00:00Z", 1.0, 10_000, 500, None, "x")
-    quiet = Pool("q", "Quiet / SOL", "2026-01-01T00:00:00Z", 1.0, 10_000, 400, None, "x")
-    market = [Candle(0, 1, 1, 1, 1, 0), Candle(86400, 1, 1, 1, 1.1, 0)]
-    candles = {"q": [Candle(0, 1, 1, 1, 2, 10), Candle(86400, 1, 1, 1, 2, 0)]}
-    result = run([alive, quiet], market, candles,
-                 cfg=BacktestConfig(top_n=5, min_liquidity_usd=0, min_volume_24h_usd=0))
-    q = next(p for p in result.positions if p.pool.address == "q")
-    assert q.dead_at_exit and q.exit_price == 2
-    assert result.dead_pools_held == 1
-    assert result.cash_usd >= 0
+class FakeOHLCV:
+    def __init__(self, candles):
+        self.candles = candles
+
+    def ohlcv(self, address, limit=500, timeframe="day"):
+        return list(self.candles)
 
 
-def test_dead_pools_are_counted_when_filter_excludes_them():
-    dead = Pool("dead", "Dead / SOL", "2026-01-01T00:00:00Z", 1.0, 0, 0, None, "x")
-    alive = Pool("alive", "Alive / SOL", "2026-01-01T00:00:00Z", 1.0, 10_000, 500, None, "x")
-    market = [Candle(0, 1, 1, 1, 1, 0), Candle(86400, 1, 1, 1, 1.1, 0)]
-    result = run([alive, dead], market)
-    assert result.dead_pools_excluded == 1
-    assert result.positions[0].pool.address == "alive"
+def test_live_pools_drop_the_in_progress_candle_and_are_reproducible():
+    now = utc(2026, 12, 5, 1)
+    exit_ts = latest_complete_midnight(now)
+    t0 = exit_ts - 4 * DAY
+    rows = [mk_candle(t0 - 2 * DAY + i * DAY, 100 + i) for i in range(8)]  # 11-29..12-06
+    pools = [mk_pool("p", "AAA / SOL", 0, 0)]
+    pool_out, candle_out = pools_with_candles(FakeOHLCV(rows), pools, t0, exit_ts, now)
+    assert len(pool_out) == 1
+    assert max(c.ts for c in candle_out["p"]) == utc(2026, 12, 4)   # no 12-05 candle
+    assert pool_out[0].price_usd == 101                              # entry candle 11-30
+    assert pool_out[0].momentum == pytest.approx(101 / 100 - 1)
+    again, _ = pools_with_candles(FakeOHLCV(rows), pools, t0, exit_ts, now + 20)
+    assert again[0].price_usd == pool_out[0].price_usd
+    assert again[0].last_trade_ts == pool_out[0].last_trade_ts
 
 
-def test_cash_never_goes_negative_under_tiny_budget_and_large_fees():
-    pools, candles = load_fixture_pools(), fixture_candles()
-    t0, hold = cohort_t0()
-    result = run(pools, cohort_market_window(market_chart_fixture(), hold, t0), candles,
-                 cfg=BacktestConfig(budget_usd=10, top_n=10, fee_rate=0.02, hold_days=hold))
-    assert result.cash_usd >= 0
-    assert all(p.amount_usd >= 0 for p in result.positions)
+# ---------------------------------------------------------------------------
+# HTTP API: validation, errors, no stale success
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(scope="module")
+def api_url():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}/api/backtest"
+    server.shutdown()
+    server.server_close()
 
 
-def test_attribution_components_equal_total():
-    pools, candles = load_fixture_pools(), fixture_candles()
-    t0, hold = cohort_t0()
-    result = run(pools, cohort_market_window(market_chart_fixture(), hold, t0), candles,
-                 cfg=BacktestConfig(hold_days=hold))
-    a = result.attribution
-    assert abs(sum(v for k, v in a.items() if k != "total_usd") - a["total_usd"]) < 1e-6
+def http_post(url, payload):
+    data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+BAD_PAYLOADS = [
+    ("negative budget", {"budget": -100}),
+    ("zero budget", {"budget": 0}),
+    ("huge raw budget", b'{"budget": 1e309}'),
+    ("nan budget string", {"budget": "nan"}),
+    ("text budget", {"budget": "abc"}),
+    ("boolean budget", {"budget": True}),
+    ("zero top", {"top": 0}),
+    ("negative top", {"top": -5}),
+    ("fractional top", {"top": 2.5}),
+    ("hold beyond saved cohort", {"hold_days": 10}),
+    ("negative volume", {"min_volume": -1}),
+    ("live string", {"live": "false"}),
+    ("live number", {"live": 1}),
+    ("bad rank", {"rank": "bogus"}),
+    ("bad cohort", {"cohort": "bogus"}),
+    ("malformed json", b"{"),
+    ("empty body", b""),
+]
+
+
+@pytest.mark.parametrize("label,payload", BAD_PAYLOADS, ids=[p[0] for p in BAD_PAYLOADS])
+def test_http_rejects_bad_input_with_a_clear_error(api_url, label, payload):
+    code, raw = http_post(api_url, payload)
+    assert code == 400, (label, raw)
+    body = json.loads(raw)
+    assert body.get("error")
+    assert "internal error" not in body["error"]
+
+
+def test_http_zero_match_is_reported_as_failure(api_url):
+    code, raw = http_post(api_url, {"min_volume": 1e12})
+    assert code == 400
+    assert "No pools matched" in json.loads(raw)["error"]
+
+
+def test_http_valid_demo_run_is_strict_json_and_complete(api_url):
+    code, raw = http_post(api_url, {"budget": 100, "top": 5, "hold_days": 4})
+    assert code == 200
+    # Strict parse: Python calls parse_constant only for NaN/Infinity tokens,
+    # so a successful strict parse proves the payload is valid JSON.  A pool
+    # name may legitimately contain the letters "NaN".
+    out = json.loads(raw, parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)))
+    assert math.isfinite(out["final_equity_usd"])
+    assert out["pools_in_universe"] > 500
+    assert out["pools_selected"] == 5
+    assert out["dead_pools_in_universe"] >= 1
+    assert len(out["universe"]) == out["pools_in_universe"]
+    assert len(out["equity_curve"]) == 5
+    assert out["sol_return_pct"] == pytest.approx(-2.69, abs=0.01)
+    assert out["attribution_usd"]["sol_market_usd"] == pytest.approx(-2.68, abs=0.1)
+    assert all("pnl_usd" in p and "return_pct" in p for p in out["positions"])
+    assert sum(v for k, v in out["attribution_usd"].items() if k != "total_usd") == pytest.approx(
+        out["attribution_usd"]["total_usd"], abs=0.01)
+
+
+def test_http_new_pool_cohort_shows_a_dead_holding(api_url):
+    code, raw = http_post(api_url, {"cohort": "new", "top": 10, "hold_days": 4})
+    assert code == 200
+    out = json.loads(raw)
+    assert out["dead_pools_held"] >= 1
+    assert any(p["status"] == "died" for p in out["positions"])
+
+
+def test_run_backtest_direct_validation():
+    for payload in ({"budget": "abc"}, {"hold_days": -1}, {"live": "false"},
+                    {"top": 0}, {"rank": "nope"}):
+        with pytest.raises(ValueError):
+            run_backtest(payload)
 
 
 def test_report_uses_configured_budget():
-    pools, candles = load_fixture_pools(), fixture_candles()
     t0, hold = cohort_t0()
-    result = run(pools, cohort_market_window(market_chart_fixture(), hold, t0), candles,
-                 cfg=BacktestConfig(budget_usd=250, top_n=3, hold_days=hold))
-    assert abs(report(result)["return_pct"] - (result.equity_usd / 250 - 1) * 100) < 0.001
+    result = run(load_fixture_pools(), fixture_market(), fixture_candles(),
+                 BacktestConfig(budget_usd=250, top_n=3, hold_days=hold))
+    assert report(result)["return_pct"] == pytest.approx(
+        (result.equity_usd / 250 - 1) * 100, abs=0.001)
 
+
+# ---------------------------------------------------------------------------
+# API client and parsing
+# ---------------------------------------------------------------------------
 
 def test_parse_pools_handles_missing_numbers():
     payload = {"data": [{"type": "pool", "attributes": {
@@ -114,20 +411,22 @@ def test_parse_pools_handles_missing_numbers():
     }}]}
     pool = parse_pools(payload)[0]
     assert pool.price_usd == 0
-    assert pool.reserve_usd == 0
-    assert pool.volume_24h_usd == 12.5
+    assert pool.volume_usd == 12.5
 
 
 def test_client_sends_pro_key_header_to_pro_base(monkeypatch):
     seen = {}
+
     class FakeResponse:
         def __enter__(self): return self
         def __exit__(self, *a): return False
         def read(self): return b'{"ok":true}'
+
     def fake_urlopen(req, timeout):
         seen["url"] = req.full_url
         seen.update(dict(req.header_items()))
         return FakeResponse()
+
     monkeypatch.setattr("cgdata.urllib.request.urlopen", fake_urlopen)
     c = Client(api_key="CG-Z-test")
     assert c.get("/ping") == {"ok": True}
@@ -136,17 +435,19 @@ def test_client_sends_pro_key_header_to_pro_base(monkeypatch):
 
 
 def test_demo_key_falls_back_to_public_base(monkeypatch):
-    import urllib.error
     calls = []
+
     class FakeResponse:
         def __enter__(self): return self
         def __exit__(self, *a): return False
         def read(self): return b'{"ok":true}'
+
     def fake_urlopen(req, timeout):
         calls.append(req.full_url)
         if "pro-api" in req.full_url:
             raise urllib.error.HTTPError(req.full_url, 401, "bad key", {}, None)
         return FakeResponse()
+
     monkeypatch.setattr("cgdata.urllib.request.urlopen", fake_urlopen)
     c = Client(api_key="CG-DEMO-shape")
     assert c.get("/ping") == {"ok": True}
@@ -155,39 +456,18 @@ def test_demo_key_falls_back_to_public_base(monkeypatch):
     assert c.header == "x-cg-demo-api-key"
 
 
-def test_demo_key_and_keyless_paths_use_public_base(monkeypatch):
+def test_plain_demo_key_uses_public_base(monkeypatch):
     seen = {}
+
     class FakeResponse:
         def __enter__(self): return self
         def __exit__(self, *a): return False
         def read(self): return b'{}'
+
     def fake_urlopen(req, timeout):
         seen["url"] = req.full_url
         return FakeResponse()
-    monkeypatch.setenv("COINGECKO_API_KEY", "")
+
     monkeypatch.setattr("cgdata.urllib.request.urlopen", fake_urlopen)
     Client(api_key="DEMO-123").get("/ping")
     assert seen["url"].startswith("https://api.coingecko.com/api/v3")
-
-
-def test_api_rejects_malformed_payload():
-    class FakeHandler(Handler):
-        path = "/api/backtest"
-        def __init__(self): pass
-        def send_response(self, code): self.code = code
-    for payload in [b"{", b'{"budget": "abc"}', b'{"hold_days": -1}']:
-        h = FakeHandler()
-        h.rfile = type("R", (), {"read": lambda self, n: payload})()
-        h.headers = {"Content-Length": str(len(payload))}
-        sent = {}
-        h._json = lambda code, body: sent.update(code=code, body=body)
-        h.do_POST()
-        assert sent["code"] == 400
-        assert "error" in sent["body"]
-
-
-def test_demo_api_returns_a_finite_result():
-    out = run_backtest({"budget": 100, "top": 5, "hold_days": 4})
-    assert out["final_equity_usd"] > 0
-    assert out["dead_pools_held"] >= 1
-    assert out["mode"] == "saved t0 cohort"

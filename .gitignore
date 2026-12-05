@@ -1,5 +1,7 @@
 __pycache__/
-*.pyc
 .pytest_cache/
+*.pyc
 .env
+tmp/
 .playwright-mcp/
+report.json

@@ -1,24 +1,45 @@
-"""CoinGecko onchain data access and honest fixture snapshots.
+"""CoinGecko onchain access, live windows, and the saved historical cohort.
 
 Attribution: On-chain data provided by GeckoTerminal (via CoinGecko API).
+
+Timing convention: every daily candle is labelled by the UTC midnight that
+*starts* it.  A fill at instant T therefore uses the candle whose ts is
+T - 86400, i.e. the last candle that finished at T.  No fill ever reads a
+candle that starts at or after the fill instant.
 """
 from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
 PUBLIC_BASE = "https://api.coingecko.com/api/v3"
 PRO_BASE = "https://pro-api.coingecko.com/api/v3"
 NETWORK = "solana"
+DAY = 86400
 ATTRIBUTION = "On-chain data provided by GeckoTerminal, via CoinGecko API"
 FIXTURES = Path(__file__).parent / "fixtures"
-DAY = 86400
+
+# Daily OHLCV changes at most once a day (and the in-progress candle is dropped
+# by the live window).  A short cache makes a second live run in the same
+# minute reproducible and cheap.
+_OHLCV_CACHE: dict = {}
+_OHLCV_LOCK = threading.Lock()
+_OHLCV_TTL = 120
+
+# Pools whose two tokens are both stablecoins are not a trading strategy, they
+# are a dollar carry; the backtester skips them (e.g. PYUSD / USDC).
+STABLES = frozenset({
+    "USDC", "USDT", "PYUSD", "USDS", "DAI", "USD1", "FDUSD", "TUSD", "USDE",
+    "USDY", "EURC", "BUSD", "USDD", "GUSD", "FRAX", "USDG", "USDP",
+})
 
 
 class CoinGeckoError(RuntimeError):
@@ -30,15 +51,20 @@ class Pool:
     address: str
     name: str
     created_at: str
-    price_usd: float
-    reserve_usd: float
-    volume_24h_usd: float
-    fdv_usd: float | None
-    dex: str
+    price_usd: float          # close of the entry candle (known at t0)
+    volume_usd: float         # USD traded in the entry candle (known at t0)
+    momentum: float | None = None       # entry candle close vs prior close
+    last_trade_ts: int | None = None    # last daily candle with any trade
+    dex: str = ""
+
+    def symbols(self) -> tuple[str, str]:
+        parts = [p.strip().upper() for p in self.name.split("/")]
+        parts += [""] * (2 - len(parts))
+        return parts[0], parts[1]
 
     @property
-    def dead(self) -> bool:
-        return self.reserve_usd <= 0 or self.volume_24h_usd <= 0
+    def stable_pair(self) -> bool:
+        return all(s in STABLES for s in self.symbols())
 
 
 @dataclass(frozen=True)
@@ -52,8 +78,8 @@ class Candle:
 
 
 def _load_env_key() -> str | None:
-    # The key lives in a local .env (never committed): the project's own, or
-    # the parent workspace's. Read it in-process only; never log it.
+    # The key lives in a local .env (never committed): this project's, or the
+    # parent workspace's. Read it in-process only; never log it.
     here = Path(__file__).resolve().parent
     for env in [here / ".env", *(p / ".env" for p in list(here.parents)[:4])]:
         if not env.exists():
@@ -69,8 +95,8 @@ class Client:
 
     def __init__(self, api_key: str | None = None, timeout: int = 25, retries: int = 2):
         self.api_key = api_key or os.environ.get("COINGECKO_API_KEY") or _load_env_key()
-        # CG-Z... keys are issued on the paid Pro/Analyst tiers. The public
-        # /ping response rejects them with error 10010, so never send one there.
+        # CG- keys are issued on the paid Pro/Analyst tiers. The public /ping
+        # rejects them, so never send one there.
         self.pro = bool(self.api_key and self.api_key.startswith("CG-"))
         self.base = PRO_BASE if self.pro else PUBLIC_BASE
         self.header = "x-cg-pro-api-key" if self.pro else "x-cg-demo-api-key"
@@ -81,9 +107,10 @@ class Client:
         try:
             return self._get(path, params)
         except CoinGeckoError as e:
-            # A Demo-tier key is also "CG-..." shaped. If the paid base
-            # rejects it, retry once on the public base instead of failing.
-            if not self.pro or "HTTP 400" not in str(e) and "HTTP 401" not in str(e):
+            text = str(e)
+            # A Demo-tier key is also "CG-" shaped. If the paid base rejects
+            # it, retry once on the public base instead of failing.
+            if not self.pro or ("HTTP 400" not in text and "HTTP 401" not in text):
                 raise
             self.pro, self.base, self.header = False, PUBLIC_BASE, "x-cg-demo-api-key"
             return self._get(path, params)
@@ -102,7 +129,8 @@ class Client:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
                     return json.loads(r.read().decode())
             except urllib.error.HTTPError as e:
-                last = f"HTTP {e.code}: {e.read(160).decode(errors='replace')}"
+                body = e.read(160).decode(errors="replace")
+                last = f"HTTP {e.code}: {body}"
                 if e.code not in (429, 500, 502, 503, 504):
                     break
             except (urllib.error.URLError, TimeoutError) as e:
@@ -119,13 +147,21 @@ class Client:
             raise CoinGeckoError("/key needs a Pro/Analyst key")
         return self.get("/key")
 
+    def pools(self, page: int = 1) -> list[Pool]:
+        return parse_pools(self.get(f"/onchain/networks/{NETWORK}/pools", {"page": page}))
+
     def new_pools(self, page: int = 1) -> list[Pool]:
         return parse_pools(self.get(f"/onchain/networks/{NETWORK}/new_pools", {"page": page}))
+
+    def token_pools(self, token: str, page: int = 1) -> list[Pool]:
+        return parse_pools(self.get(f"/onchain/networks/{NETWORK}/tokens/{token}/pools",
+                                   {"page": page}))
 
     def trending_pools(self, pages: int = 10) -> list[Pool]:
         seen: dict[str, Pool] = {}
         for page in range(1, pages + 1):
-            batch = parse_pools(self.get(f"/onchain/networks/{NETWORK}/trending_pools", {"page": page}))
+            batch = parse_pools(self.get(f"/onchain/networks/{NETWORK}/trending_pools",
+                                         {"page": page}))
             if not batch:
                 break
             for pool in batch:
@@ -136,13 +172,22 @@ class Client:
         return parse_pool(self.get(f"/onchain/networks/{NETWORK}/pools/{address}")["data"])
 
     def ohlcv(self, address: str, limit: int = 500, timeframe: str = "day") -> list[Candle]:
+        key = (address, limit, timeframe)
+        now = time.time()
+        with _OHLCV_LOCK:
+            hit = _OHLCV_CACHE.get(key)
+            if hit and hit[0] > now:
+                return list(hit[1])
         path = f"/onchain/networks/{NETWORK}/pools/{address}/ohlcv/{timeframe}"
         rows = self.get(path, {"aggregate": 1, "limit": limit, "currency": "usd",
                                "include_empty_intervals": "true"})["data"]["attributes"]["ohlcv_list"]
-        return sorted((Candle(*row[:6]) for row in rows), key=lambda c: c.ts)
+        candles = sorted((Candle(*row[:6]) for row in rows), key=lambda c: c.ts)
+        with _OHLCV_LOCK:
+            _OHLCV_CACHE[key] = (now + _OHLCV_TTL, candles)
+        return list(candles)
 
     def market_chart(self, days: int = 30) -> list[Candle]:
-        data = self.get(f"/coins/{NETWORK}/market_chart", {"vs_currency": "usd", "days": days})
+        data = self.get("/coins/solana/market_chart", {"vs_currency": "usd", "days": days})
         return [Candle(ts // 1000, p, p, p, p, 0) for ts, p in data["prices"]]
 
 
@@ -156,14 +201,14 @@ def _num(v) -> float:
 def parse_pool(obj: dict) -> Pool:
     a = obj["attributes"]
     rel = obj.get("relationships", {})
-    dex = (rel.get("dex", {}).get("data", {}) or {}).get("id", "unknown")
+    dex = (rel.get("dex", {}).get("data", {}) or {}).get("id", "")
     return Pool(
-        address=a["address"], name=a.get("name", a["address"]),
-        created_at=a.get("pool_created_at", ""),
+        address=a["address"],
+        name=a.get("name", a["address"]),
+        created_at=a.get("pool_created_at", "") or "",
         price_usd=_num(a.get("base_token_price_usd")),
-        reserve_usd=_num(a.get("reserve_in_usd")),
-        volume_24h_usd=_num((a.get("volume_usd") or {}).get("h24")),
-        fdv_usd=_num(a.get("fdv_usd")) or None, dex=dex,
+        volume_usd=_num((a.get("volume_usd") or {}).get("h24")),
+        dex=dex,
     )
 
 
@@ -171,64 +216,175 @@ def parse_pools(payload: dict) -> list[Pool]:
     return [parse_pool(p) for p in payload.get("data", []) if p.get("type") == "pool"]
 
 
+# ---------------------------------------------------------------------------
+# Saved historical cohort
+# ---------------------------------------------------------------------------
+
+COHORT = "cohort_t0.json"
+
+
 def fixture(name: str) -> dict:
     with (FIXTURES / name).open(encoding="utf-8") as f:
         return json.load(f)
-
-
-COHORT = "cohort_t0.json"
 
 
 def _cohort() -> dict:
     return fixture(COHORT)
 
 
+def cohort_meta() -> dict:
+    c = _cohort()
+    return {k: v for k, v in c.items() if k not in ("pools",)}
+
+
 def cohort_t0() -> tuple[int, int]:
-    """(t0 timestamp, hold_days) of the saved historical snapshot."""
+    """(entry instant, hold_days). Entry is the close of the snapshot day."""
     c = _cohort()
     return int(c["t0_ts"]), int(c["hold_days"])
 
 
 def load_fixture_pools() -> list[Pool]:
-    # A real 2026-10-22 t0 snapshot: pools created 2023-2026, 142 alive
-    # entries, one of which has no trades by the 2026-10-26 exit day.
-    return [parse_pool({"type": "pool", "attributes": a}) for a in _cohort()["pools"].values()]
+    c = _cohort()
+    return [Pool(
+        address=a,
+        name=r["name"],
+        created_at=r.get("created_at", "") or "",
+        price_usd=float(r["entry_price"]),
+        volume_usd=float(r["entry_volume_usd"]),
+        momentum=r.get("momentum"),
+        last_trade_ts=r.get("last_trade_ts"),
+        dex=r.get("dex", ""),
+    ) for a, r in c["pools"].items()]
 
 
 def fixture_candles() -> dict[str, list[Candle]]:
-    return {address: [Candle(*row[:6]) for row in rows]
-            for address, rows in _cohort()["candles"].items()}
+    c = _cohort()
+    return {a: [Candle(*row) for row in r.get("candles", [])]
+            for a, r in c["pools"].items()}
 
 
-def market_chart_fixture() -> list[Candle]:
-    data = fixture("sol_market_chart.json")
-    return [Candle(ts // 1000, p, p, p, p, 0) for ts, p in data["prices"]]
+def fixture_market() -> list[Candle]:
+    return [Candle(ts, p, p, p, p, 0) for ts, p in _cohort()["sol"]]
 
 
-def cohort_market_window(market: list[Candle], hold_days: int = 1,
-                         t0: int | None = None) -> list[Candle]:
-    """Calendar-day window [t0, t0 + hold_days] over hourly SOL prices."""
-    if t0 is None:
-        t0 = cohort_t0()[0]
-    window = [c for c in market if t0 <= c.ts <= t0 + hold_days * DAY]
-    if len(window) < 2:
-        raise CoinGeckoError("SOL market chart does not cover the cohort window")
-    return window
+# ---------------------------------------------------------------------------
+# Candle timing helpers
+# ---------------------------------------------------------------------------
+
+def candle_ending_at(candles: list[Candle], ts: int) -> Candle | None:
+    """The last candle that finished at or before instant ts."""
+    best = None
+    for c in candles:
+        if c.ts <= ts - DAY and (best is None or c.ts > best.ts):
+            best = c
+    return best
 
 
-def pools_with_candles(client: "Client", pools: list[Pool], t0: int,
-                       limit: int = 40) -> dict[str, list[Candle]]:
-    """Own daily candles for the highest-volume pools that traded at t0."""
-    out: dict[str, list[Candle]] = {}
-    for pool in sorted(pools, key=lambda p: -p.volume_24h_usd)[:limit]:
-        candles = client.ohlcv(pool.address)
-        if candles and candles[0].ts <= t0 <= candles[-1].ts:
-            out[pool.address] = candles
-    return out
+def candle_at_or_before(candles: list[Candle], ts: int) -> Candle | None:
+    best = None
+    for c in candles:
+        if c.ts <= ts and (best is None or c.ts > best.ts):
+            best = c
+    return best
 
 
-def live_window(client: "Client", hold_days: int) -> list[Candle]:
-    """Historical live window: exit is the last complete UTC day."""
-    market = client.market_chart(max(30, hold_days + 2))
-    t0 = (market[-1].ts // DAY) * DAY - hold_days * DAY
-    return cohort_market_window(market, hold_days, t0)
+def complete_candles(candles: list[Candle], now: float) -> list[Candle]:
+    """Drop the in-progress current-day candle: a daily candle is complete
+    only once its whole interval has elapsed."""
+    return [c for c in candles if c.ts + DAY <= now]
+
+
+def latest_complete_midnight(now: float) -> int:
+    """The latest UTC midnight whose candle has finished (today 00:00)."""
+    return int(now // DAY) * DAY
+
+
+def _price_at(points: list[Candle], ts: int) -> float:
+    prior = [c for c in points if c.ts <= ts]
+    if not prior:
+        raise CoinGeckoError("SOL market chart does not cover the requested instant")
+    return prior[-1].close
+
+
+def market_points(client: Client, t0: int, t1: int) -> list[Candle]:
+    """One SOL close per UTC midnight from t0 through t1."""
+    days = max(30, (t1 - t0) // DAY + 2)
+    chart = client.market_chart(days)
+    return [Candle(t0 + d * DAY, p, p, p, p, 0)
+            for d in range((t1 - t0) // DAY + 1)
+            for p in [_price_at(chart, t0 + d * DAY)]]
+
+
+# ---------------------------------------------------------------------------
+# Live universe
+# ---------------------------------------------------------------------------
+
+QUOTE_TOKENS = {
+    "SOL": "So11111111111111111111111111111111111111112",
+    "USDC": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "USDT": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+}
+
+
+def live_candidates(client: Client, pages: int = 5, token_pages: int = 1,
+                    workers: int = 6) -> list[Pool]:
+    """A present-day venue sample. It is survivor-only by construction: a pool
+    GeckoTerminal has removed cannot appear here. The saved cohort is the
+    survivorship test; this is for fresh numbers only."""
+    jobs = [("pools", page) for page in range(1, pages + 1)]
+    jobs += [(token, page) for token in QUOTE_TOKENS.values()
+             for page in range(1, token_pages + 1)]
+
+    def fetch(job):
+        kind, page = job
+        try:
+            if kind == "pools":
+                return client.pools(page)
+            if kind == "new":
+                return client.new_pools(page)
+            return client.token_pools(kind, page)
+        except CoinGeckoError:
+            return []
+
+    seen: dict[str, Pool] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for batch in ex.map(fetch, jobs):
+            for pool in batch:
+                seen[pool.address] = pool
+    return list(seen.values())
+
+
+def pools_with_candles(client: Client, pools: list[Pool], t0: int, t1: int,
+                       now: float, workers: int = 6) -> tuple[list[Pool], dict[str, list[Candle]]]:
+    """Fetch each pool's own daily candles and keep only pools that actually
+    traded in the last completed day before t0."""
+    limit = max(30, int((now - t0) // DAY) + 3)
+
+    def fetch(pool):
+        try:
+            return pool, client.ohlcv(pool.address, limit=limit)
+        except CoinGeckoError:
+            return pool, []
+
+    out_pools: list[Pool] = []
+    out_candles: dict[str, list[Candle]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for pool, raw in ex.map(fetch, pools):
+            candles = complete_candles(raw, now)
+            entry = candle_ending_at(candles, t0)
+            if not entry or entry.close <= 0 or entry.volume <= 0:
+                continue
+            prev = candle_ending_at(candles, t0 - DAY)
+            nz = [c.ts for c in candles if c.volume > 0]
+            out_pools.append(Pool(
+                address=pool.address,
+                name=pool.name,
+                created_at=pool.created_at,
+                price_usd=entry.close,
+                volume_usd=entry.volume,
+                momentum=(entry.close / prev.close - 1) if prev and prev.close > 0 else None,
+                last_trade_ts=max(nz) if nz else None,
+                dex=pool.dex,
+            ))
+            out_candles[pool.address] = candles
+    return out_pools, out_candles
