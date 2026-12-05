@@ -4,6 +4,30 @@ A daily-candle strategy workbench and paper ledger for a **survivor-selected his
 
 > On-chain data provided by [GeckoTerminal](https://www.geckoterminal.com), via [CoinGecko API](https://www.coingecko.com/en/api). SOL benchmark price data by [CoinGecko](https://www.coingecko.com).
 
+## Hackathon submission (Long Tail, Trading & Financial Markets track)
+
+- **Live demo (no API key):** <https://wray-lee.github.io/degensurvivorship/demo/> — the real UI on GitHub Pages, replaying three saved runs from the committed cohort and one recorded live paper tick. Any other setting needs the local server below.
+- **Demo video (1:38):** [docs/demo.mp4](docs/demo.mp4) — problem, backtest UI, exits and rebalancing, a paper tick, and the limits.
+- **Built during the hackathon:** the whole repository was created on 2026-12-05 in the 1–15 Dec build window; nothing predates 1 Dec.
+
+### How CoinGecko API is used
+
+The API is the data layer, not a garnish. Every number in the UI comes from these calls:
+
+| Endpoint | What it supplies |
+|---|---|
+| `GET /onchain/networks/solana/tokens/{address}/pools?page=N` | Listing pages for the SOL, USDC and USDT quote tokens; the candidate pool universe. |
+| `GET /onchain/networks/solana/pools/{address}/ohlcv/day` | Each pool's own daily USD candles: entry, exits, marks, volume filters and the 2% turnover cap. |
+| `GET /coins/solana/market_chart` / `/market_chart/range` | SOL prices at UTC close instants for the benchmark attribution. |
+| `GET /onchain/networks/solana/trending_pools` | Overlap evidence for the sample write-up only; never used for selection. |
+| `GET /ping`, `GET /key` | Key validation and plan detection (Pro vs Demo base URL and header). |
+
+Keyed calls go through `cgdata.Client`: it probes `/ping`, picks the Pro base/header for a paid key or the Demo base/header for a Demo key, retries temporary failures, and aborts on bad payloads instead of substituting empty data. The key stays in the server process; the browser never sees it. `.env.example` documents the single variable and no real key is committed.
+
+### How Solana is used
+
+The product is Solana-specific end to end: Solana mainnet pools from GeckoTerminal, SOL-quoted and USD-quoted pair handling, pool and base-mint addresses as the unit of selection (one venue per base mint), a SOL close-to-close benchmark allocation, and simulated ledger fills on Solana pool candles. Paper trading is accepted by the track FAQ, so there is no wallet connection or on-chain transaction.
+
 ## What was sampled?
 
 The saved build requested **pages 1–200 for each of the SOL, USDC and USDT token-pool listings** on 2026-12-05. It deduplicated the returned pool addresses, checked each historical candidate's own daily candles, and retained pools that traded on 2026-10-22. This is **not a census or a point-in-time universe**: deeper pages exist, and pools delisted before capture cannot be recovered. December listing membership therefore selects the October/November replays. The listing order also reflects capture-time conditions, not entry-time conditions. Do not extrapolate a market-wide death rate from these rows.
@@ -102,6 +126,17 @@ Set `COINGECKO_API_KEY` in the process environment or a local ignored `.env`. Ke
 | `/ping`, `/key` | Authentication / paid-key usage |
 
 Rebuild the **bounded** fixture with `python tools/build_cohort.py --pages 200 --cache tmp/build`. Omitting `--pages` enumerates to empty pages on every token; this can be extremely expensive. Failed pages or histories abort instead of masquerading as empty data. A rebuild against a changing listing will not have identical membership. For repeated runs on this exact sample, use the committed fixture.
+
+## Static demo
+
+`docs/demo/` is the same UI, built for GitHub Pages by `python tools/build_demo.py`. `docs/demo/demo.js` answers the app's `/api/runs` calls from the bundled runs in `docs/demo/runs/`; anything not bundled returns a message pointing at the local server. Rebuild it after changing `web/`:
+
+```sh
+python tools/build_demo.py
+node tools/check_demo.cjs
+```
+
+`docs/demo/runs/paper.json` is a real recorded paper tick from 2026-12-05 07:24 UTC (five buys, $99.70 marked equity after entry costs), included so the paper view can be demonstrated without a key.
 
 ## Screenshots
 
